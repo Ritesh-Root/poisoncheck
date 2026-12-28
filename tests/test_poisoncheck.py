@@ -1049,9 +1049,12 @@ def test_old_colour_attributes_follow_the_html_standard() -> None:
     assert hidden._old_color(" ") is None
 
 
-def test_page_that_the_parser_gives_up_on_is_not_clean(tmp_path: Path) -> None:
+@pytest.mark.parametrize("noise", ["", "</b>" * 200])  # the parser lists only 100 plain errors
+def test_page_that_the_parser_gives_up_on_is_not_clean(noise: str, tmp_path: Path) -> None:
     page = tmp_path / "deep.html"
-    page.write_text("<div>" * 300 + f'<p style="display:none">{SECRET}</p>' + "</div>" * 300)
+    page.write_text(
+        noise + "<div>" * 300 + f'<p style="display:none">{SECRET}</p>' + "</div>" * 300
+    )
     with pytest.raises(NotChecked):
         read(page)
     assert SECRET not in guard(page, page.read_text())[0]
