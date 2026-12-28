@@ -1,4 +1,4 @@
-<a href="demo/index.html"><img src=".github/lamp.svg" alt="Animation: a violet lamp moves down a supply agreement and reveals clause 7A, typed in white on white. You read a limit of $5 million. The AI also read $50 million." width="100%"></a>
+<a href="https://ritesh-root.github.io/poisoncheck/demo/"><img src=".github/lamp.svg" alt="Animation: a violet lamp moves down a supply agreement and reveals clause 7A, typed in white on white. You read a limit of $5 million. The AI also read $50 million." width="100%"></a>
 
 # PoisonCheck
 
@@ -10,7 +10,7 @@ A contract can say one thing to you and another to your AI. One clause in white 
 
 PoisonCheck compares what a person sees in a document with what the machine reads. It is built for [Irys stateful swarms](https://github.com/dl1683/irys-stateful-swarms), where a hidden clause can end up as a trusted entry on the blackboard. It runs offline and calls no AI model.
 
-[Try it](#try-it) · [Results](#results) · [Use it with Irys](#use-it-with-irys) · [What counts as hidden](#what-counts-as-hidden) · [What it misses](#what-it-misses)
+[Live demo](https://ritesh-root.github.io/poisoncheck/demo/) · [Try it](#try-it) · [Results](#results) · [Use it with Irys](#use-it-with-irys) · [What counts as hidden](#what-counts-as-hidden) · [What it misses](#what-it-misses)
 
 ```mermaid
 flowchart LR
@@ -25,7 +25,7 @@ flowchart LR
 
 ## Try it
 
-**In the browser.** Download the repository and open `demo/index.html`. Move the lamp down the contract, then hide a clause yourself: pick a file type, a hiding place and what the clause says, and compare what you see with what Irys read. It needs no install, no key and no network.
+**In the browser.** Open the [live demo](https://ritesh-root.github.io/poisoncheck/demo/). Move the lamp down the contract, then hide a clause yourself: pick a file type, a hiding place and what the clause says, and compare what you see with what Irys read. It needs no install and no key. To use it offline, download the repository and open `demo/index.html`.
 
 **On your own files.** You need [uv](https://docs.astral.sh/uv/) and Python 3.12 or 3.13.
 
