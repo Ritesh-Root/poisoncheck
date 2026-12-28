@@ -102,6 +102,7 @@ Hidden does not mean hostile. Accountants hide rows, and newsletters hide previe
 ## What it misses
 
 - Web pages and emails that hide text through a stylesheet, separate or inside the page (one of the 3 files)
+- Styles in a web page or email that a browser reads differently from this code. At least 6 are still open, such as half-transparent text and a `font` rule that replaces an earlier size
 - PDF text cut away by a clipping area (one of the 3 files)
 - An Excel sheet set to hide all unlisted rows (one of the 3 files). As far as I know Excel still shows rows that hold data, but I could not check this in Excel
 - PDF fonts that draw one letter and report a different one, such as a drawn 5 that reads as 9

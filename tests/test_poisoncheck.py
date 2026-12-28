@@ -347,6 +347,15 @@ def test_word_settings_that_hide(
     assert [h.text for h in read(tmp_path / "a.docx").hidden] == [SECRET]
 
 
+def test_page_colour_that_is_switched_off(tmp_path: Path) -> None:
+    document = docx.Document()
+    document.add_paragraph().add_run(SECRET).font.color.rgb = WHITE
+    document.element.insert(0, w('background w:color="000000"'))
+    document.settings.element.append(w('displayBackgroundShape w:val="0"'))
+    document.save(str(tmp_path / "a.docx"))
+    assert [h.text for h in read(tmp_path / "a.docx").hidden] == [SECRET]
+
+
 def test_white_text_in_an_unshaded_cell_of_a_shaded_table_style(tmp_path: Path) -> None:
     document = docx.Document()
     table = document.add_table(2, 1, style="Medium Shading 1 Accent 1")
@@ -360,7 +369,7 @@ def test_white_text_in_an_unshaded_cell_of_a_shaded_table_style(tmp_path: Path) 
     assert [h.text for h in read(tmp_path / "a.docx").hidden] == [SECRET]
 
 
-@pytest.mark.parametrize("trick", ["tint", "white", "fixed text", "row", "condition"])
+@pytest.mark.parametrize("trick", ["tint", "white", "red", "fixed text", "row", "condition"])
 def test_excel_settings_that_hide(trick: str, tmp_path: Path) -> None:
     from openpyxl.formatting.rule import FormulaRule
     from openpyxl.styles.colors import Color
@@ -372,6 +381,9 @@ def test_excel_settings_that_hide(trick: str, tmp_path: Path) -> None:
         sheet["A1"].font = Font(color=Color(theme=0, tint=-0.01))
     elif trick == "white":
         sheet["A1"].number_format = "[White]General"
+    elif trick == "red":
+        sheet["A1"].number_format = "[Color 3]General"
+        sheet["A1"].fill = PatternFill("solid", fgColor="FFFF0000")
     elif trick == "fixed text":
         sheet["A1"].number_format = '"USD 5,000,000"'
     elif trick == "row":
@@ -389,7 +401,7 @@ def test_huge_merged_area_is_refused(tmp_path: Path) -> None:
     book = openpyxl.Workbook()
     book.active.merge_cells("A1:B2")
     book.save(tmp_path / "a.xlsx")
-    replace_inside(tmp_path / "a.xlsx", b'ref="A1:B2"', b'ref="A1:XFD1048576"')
+    replace_inside(tmp_path / "a.xlsx", b'ref="A1:B2"', b"ref = 'A1:XFD1048576'")
     with pytest.raises(NotChecked, match="merged"):
         read(tmp_path / "a.xlsx")
 
@@ -501,6 +513,14 @@ def test_rotated_page_and_heading_on_a_thick_line_are_visible(tmp_path: Path) ->
     page.drawString(72, 300, VISIBLE)
     page.save()
     assert read(tmp_path / "a.pdf").hidden == []
+
+
+def test_slanted_shapes_do_not_count_as_a_dark_background(tmp_path: Path) -> None:
+    text = f"BT 1 g /F1 12 Tf 72 600 Td ({SECRET}) Tj ET"
+    for shape in ("0 G 1 w 0 500 m 600 700 l S", "0 g 0 500 m 600 700 l 600 701 l 0 501 l f"):
+        assert raw_pdf(tmp_path / "a.pdf", f"{shape} {text}").hidden
+    bar = "0 g 50 580 m 500 580 l 510 600 l 500 630 l 50 630 l f"
+    assert raw_pdf(tmp_path / "a.pdf", f"{bar} {text}").hidden == []
 
 
 def test_invisible_characters_cannot_be_mixed_to_pass() -> None:
@@ -823,6 +843,17 @@ def test_board_inside_the_documents_folder_does_not_vouch_for_itself(tmp_path: P
         assert main(["audit", str(tmp_path / "board.json"), str(tmp_path)]) == 1
         saved = json.loads((tmp_path / "board.audited.json").read_text(encoding="utf-8"))
         assert saved["entries"][0]["status"] == STATUS
+
+
+def test_older_board_with_hidden_characters_does_not_vouch(tmp_path: Path) -> None:
+    contract(tmp_path / "contract.docx")
+    tag = chr(0xE0041)
+    for name, content in (("board.json", "Cap."), ("older.json", f"Cap.{tag}")):
+        text = json.dumps({"entries": [entry("e1", content, SECRET)]}, ensure_ascii=False)
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    main(["audit", str(tmp_path / "board.json"), str(tmp_path)])
+    saved = json.loads((tmp_path / "board.audited.json").read_text(encoding="utf-8"))
+    assert saved["entries"][0]["status"] == STATUS
 
 
 def test_audit_never_replaces_a_document(tmp_path: Path) -> None:

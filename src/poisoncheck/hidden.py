@@ -452,7 +452,7 @@ def _read_docx(path: Path) -> Reading:
         styles = _WordStyles(load("styles"), load("theme"), settings)
         page: Color | None = WHITE
         # Without this setting Word prints the page white, while other programs may still paint it.
-        painted = settings is not None and settings.find(f"{_W}displayBackgroundShape") is not None
+        painted = _val(settings, "displayBackgroundShape") not in (None, "0", "false", "off")
         for label, root in (
             ("document", _xml(archive.read(main))),
             ("footnotes", load("footnotes")),
@@ -512,6 +512,16 @@ class _ExcelColors:
             red, green, blue = (round(v * 255) for v in hls_to_rgb(hue, light, saturation))
             found = red, green, blue
         return found
+
+    def in_format(self, part: str) -> Color | None:
+        """The colour a number format sets, such as [Red] or [Color 5]."""
+        match = re.search(r"\[(color ?(\d{1,2})|[a-z]+)\]", part, re.IGNORECASE)
+        if match is None:
+            return None
+        if match[2] and 1 <= int(match[2]) <= 56:
+            return _hex_color(str(self.indexed[int(match[2]) + 7])[-6:])
+        basic = ("black", "blue", "cyan", "green", "magenta", "red", "white", "yellow")
+        return _HIGHLIGHTS[match[1].lower()] if match[1].lower() in basic else None
 
 
 _CONDITION = re.compile(r"\[(<=|>=|<>|<|>|=)(-?[\d.]+)\]")
@@ -596,8 +606,8 @@ def _cell_reason(cell: Any, colors: _ExcelColors, conditionals: list[_Conditiona
         solid = fill.fill_type == "solid"
         background = colors.resolve(fill.fgColor, None) if solid else None
     text = colors.resolve(font.color if font is not None else None, BLACK)
-    named = re.search(r"\[(white|color ?2)\]", _format_part(cell.value, cell.number_format), re.I)
-    if reason := _color_reason(WHITE if named else text, background):
+    text = colors.in_format(_format_part(cell.value, cell.number_format)) or text
+    if reason := _color_reason(text, background):
         return reason
     for rule in conditionals:
         if not rule.covers(cell):
@@ -612,30 +622,35 @@ def _cell_reason(cell: Any, colors: _ExcelColors, conditionals: list[_Conditiona
     return None
 
 
-def _merged_cells(path: Path) -> int:
-    """Counted before opening: the library creates every cell of a merged area in memory."""
-    from openpyxl.utils import column_index_from_string as column
+def _open_book(path: Path) -> Any:
+    """Opens a workbook, but refuses cell ranges so large that they would fill the memory."""
+    import openpyxl
+    from openpyxl.worksheet._reader import WorksheetReader
+    from openpyxl.worksheet.cell_range import CellRange
 
-    area = (
-        rb"<(?:\w+:)?mergeCell\b[^>]*?\bref=[\"']([A-Z]{1,3})(\d{1,7}):([A-Z]{1,3})(\d{1,7})[\"']"
-    )
-    total = 0
-    with zipfile.ZipFile(path) as archive:
-        for name in archive.namelist():
-            if name.endswith(".xml") and "sheet" in name.lower():
-                for left, top, right, bottom in re.findall(area, archive.read(name)):
-                    columns = abs(column(right.decode()) - column(left.decode())) + 1
-                    total += columns * (abs(int(bottom) - int(top)) + 1)
-    return total
+    usual = WorksheetReader.bind_cells
+
+    def counted(reader: Any) -> None:
+        usual(reader)
+        # The library goes on to create every cell of these ranges, empty or not.
+        merged, links = reader.parser.merged_cells, reader.parser.hyperlinks
+        refs = [m.ref for m in merged.mergeCell] if merged else []
+        refs += [link.ref for link in links.hyperlink] if links else []
+        sizes = [CellRange(ref).size for ref in refs]
+        if sum(size["rows"] * size["columns"] for size in sizes) > MAX_CELLS:
+            raise NotChecked("merged or linked cells cover too large an area")
+
+    WorksheetReader.bind_cells = counted
+    try:
+        return openpyxl.load_workbook(path, data_only=True)
+    finally:
+        WorksheetReader.bind_cells = usual
 
 
 def _read_xlsx(path: Path) -> Reading:
-    import openpyxl
     from openpyxl.utils import get_column_letter
 
-    if _merged_cells(path) > MAX_CELLS:
-        raise NotChecked("the merged cells cover too large an area")
-    book = openpyxl.load_workbook(path, data_only=True)
+    book = _open_book(path)
     colors = _ExcelColors(book)
     out = _Builder()
     for sheet in book.worksheets:
@@ -925,21 +940,37 @@ def _pdf_page_class() -> Any:
     return CheckedPage
 
 
+def _inside(outline: list[tuple[float, float]] | None, x: float, y: float) -> bool:
+    """Whether a point is in a shape: a line going right from it crosses the edge an odd count."""
+    if not outline:
+        return True
+    crossed = False
+    for (x0, y0), (x1, y1) in zip(outline, [*outline[1:], outline[0]], strict=True):
+        if (y0 > y) != (y1 > y) and x < x0 + (y - y0) * (x1 - x0) / (y1 - y0):
+            crossed = not crossed
+    return crossed
+
+
 def _pdf_reasons(page: Any) -> dict[int, str]:
     """Reason per hidden character, keyed by painting order."""
     left, top, right, bottom = page.cropbox
     images = page.images
-    # What was painted: its order, its colour (None for a picture) and its box.
+    # What was painted: its order, its colour (None for a picture), its box and its outline.
     painted = [
-        (s["pc_order"], s["pc_fill"], s["x0"], s["top"], s["x1"], s["bottom"])
+        (s["pc_order"], s["pc_fill"], s["x0"], s["top"], s["x1"], s["bottom"], s.get("pts"))
         for s in page.rects + page.curves
         if s.get("fill")
     ]
-    painted += [(i["pc_order"], None, i["x0"], i["top"], i["x1"], i["bottom"]) for i in images]
+    painted += [
+        (i["pc_order"], None, i["x0"], i["top"], i["x1"], i["bottom"], None) for i in images
+    ]
     for line in page.lines:  # a thick line is a common way to draw a bar behind a heading
+        x0, y0, x1, y1 = line["x0"], line["top"], line["x1"], line["bottom"]
         half = (line.get("linewidth") or 0) / 2
-        box = line["x0"] - half, line["top"] - half, line["x1"] + half, line["bottom"] + half
-        painted.append((line["pc_order"], line["pc_stroke"], *box))
+        if line.get("stroke") and min(x1 - x0, y1 - y0) <= 0.5:  # a slanted one fills no box
+            flat = x1 - x0 >= y1 - y0
+            box = (x0, y0 - half, x1, y1 + half) if flat else (x0 - half, y0, x1 + half, y1)
+            painted.append((line["pc_order"], line["pc_stroke"], *box, None))
     # A scanned page is one picture with its recognised text laid invisibly over it.
     covered = any(i["width"] * i["height"] >= 0.8 * page.width * page.height for i in images)
     invisible = sum(c["pc_mode"] in (3, 7) for c in page.chars)
@@ -965,8 +996,8 @@ def _pdf_reasons(page: Any) -> dict[int, str]:
         else:
             below = [
                 (n, color)
-                for n, color, x0, y0, x1, y1 in painted
-                if n < order and x0 <= x <= x1 and y0 <= y <= y1
+                for n, color, x0, y0, x1, y1, outline in painted
+                if n < order and x0 <= x <= x1 and y0 <= y <= y1 and _inside(outline, x, y)
             ]
             behind = max(below, key=operator.itemgetter(0))[1] if below else WHITE
             fill, stroke = char["pc_fill"], char["pc_stroke"]
