@@ -7,6 +7,8 @@ __pycache__/
 dist/
 .env*
 .DS_Store
+# made by `astryx theme build`
+demo/source/poisoncheck.*
 # build-process files stay on this machine
 CLAUDE.md
 AGENTS.md

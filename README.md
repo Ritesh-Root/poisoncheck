@@ -177,9 +177,14 @@ uv pip install --python ../irys-env -r ../irys/pyproject.toml -e . python-docx r
 ../irys-env/bin/python bench/run.py --irys ../irys
 ../irys-env/bin/python bench/quote_check.py --irys ../irys --server ../irys/packages/blackboard-mcp/claude-plugin/server/index.mjs
 python bench/make_demo_data.py
+
+npm install --global @astryxdesign/cli@0.7.17
+astryx theme build demo/source/theme.ts --out demo/source/poisoncheck.css
+astryx experimental export demo/source/page.tsx --out demo/index.html \
+  --title "PoisonCheck: see what the AI reads and you don't"
 ```
 
-The blackboard check needs Node 18 or newer. Results are saved in `bench/results.json` and `bench/quote_check.json`, and the last command copies them into the demo page.
+The blackboard check needs Node 18 or newer. Results are saved in `bench/results.json` and `bench/quote_check.json`. The last four commands put them into the demo page, which is built with [Astryx](https://github.com/meta/astryx) and saved as one file that opens offline. The licences of the packages inside it are in `demo/THIRD_PARTY_LICENSES.txt`.
 
 </details>
 
