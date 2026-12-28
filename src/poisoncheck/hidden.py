@@ -1132,15 +1132,11 @@ class _Rule:
         token = self.tokens[0]
         return float(token.value) / (100 if token.type == "percentage" else 1)
 
-    @property
-    def length(self) -> float | None:
-        return _length(self.tokens[0]) if len(self.tokens) == 1 else None
-
 
 def _length(token: Any, parent: float | None = 12.0, root: float | None = 12.0) -> float | None:
     """A CSS length in points, or None when it is not one or rests on a size that is unknown."""
     if token.type == "percentage":
-        return float(token.value) * 0.06
+        return float(token.value) * 6  # the whole window or parent stands for 600 points
     if token.type == "number":
         return 0.0 if token.value == 0 else None
     if token.type != "dimension":
@@ -1198,27 +1194,24 @@ def _rules(style: str, known: frozenset[str]) -> tuple[list[_Rule], frozenset[st
     return rules, known
 
 
-def _amounts(tokens: list[Any]) -> Iterator[float]:
-    """Every number inside a calculation, lengths in points."""
-    for token in tokens:
-        if token.type in ("function", "() block"):
-            yield from _amounts(getattr(token, "arguments", None) or token.content)
-        elif token.type == "number":
-            yield abs(token.value)
-        elif token.type == "dimension":
-            yield abs(_length(token) or token.value)
-
-
-# How far these have to move the text before it has left the page: 100 or 1,000 pixels.
-_MOVES = dict.fromkeys(("text-indent", "left", "top", "right", "bottom"), 75)
-_MOVES |= {"margin-left": 750, "margin-top": 750}
 _CANNOT_TELL = "a style that could not be checked"
 
 
-def _css_hides(rules: list[_Rule]) -> str | None:
+def _reach(name: str, placed: bool) -> float | None:
+    """How far a property has to move text before it has left the page: 100 or 1,000 pixels."""
+    if name.startswith("margin"):
+        return 750
+    if name == "text-indent" or (
+        placed and name.startswith(("left", "top", "right", "bottom", "inset"))
+    ):
+        return 75
+    return None
+
+
+def _css_hides(rules: list[_Rule], size: float | None, root: float | None) -> str | None:
     """A browser skips values it does not know, so any value that hides counts.
 
-    A variable that is left at this point was set in the page itself, so it is reported.
+    A calculation, or a variable that the page itself sets, is reported and not worked out.
     """
     words = defaultdict[str, set[str]](set)
     for rule in rules:
@@ -1229,25 +1222,20 @@ def _css_hides(rules: list[_Rule]) -> str | None:
         return "visibility:hidden"
     if any("var(" in words[n] for n in ("display", "visibility", "clip", "clip-path", "transform")):
         return _CANNOT_TELL
-    placed = bool({"absolute", "fixed", "var("} & words["position"])
+    placed = bool({"absolute", "fixed", "relative", "var("} & words["position"])
     overflow = words["overflow"] | words["overflow-x"] | words["overflow-y"]
     cut = bool({"hidden", "clip", "var("} & overflow)
     for rule in rules:
-        length = rule.length
-        limit = _MOVES.get(rule.name)
-        if limit and (placed or rule.name not in ("left", "top", "right", "bottom")):
-            if length is not None and length <= -limit:
+        reach = _reach(rule.name, placed)
+        box = cut and rule.name in ("height", "max-height", "width", "max-width")
+        if reach or box:
+            if any(token.type == "function" for token in rule.tokens):
+                return _CANNOT_TELL
+            lengths = [n for t in rule.tokens if (n := _length(t, size, root)) is not None]
+            if reach and min(lengths, default=0) <= -reach:
                 return "off-screen"
-            calculated = any(token.type == "function" for token in rule.tokens)
-            if "var(" in rule.text or (
-                calculated and max(_amounts(rule.tokens), default=0) >= limit
-            ):
-                return _CANNOT_TELL
-        if cut and rule.name in ("height", "max-height", "width", "max-width"):
-            if length is not None and length <= 0.75:
+            if box and min(lengths, default=1) <= 0.75:
                 return "box with no size"
-            if "var(" in rule.text:
-                return _CANNOT_TELL
         if rule.name in ("clip-path", "clip", "transform") and re.search(
             r"inset\(\s*(?:[5-9]\d|100)%|circle\(\s*0|rect\(\s*[01](?:px)?[\s,]"
             r"|scale[xy3d]*\(\s*0[\s,.0]*\)",
@@ -1328,9 +1316,6 @@ def _html_look(element: Any, look: _Look) -> _Look:
     if len(style) > MAX_STYLE_CHARS:
         return _Look("a style too long to check")
     rules, variables = _rules(style, look.variables)
-    if reason := _css_hides(rules):
-        return _Look(reason)
-
     color, alpha, behind, size = look.color, look.alpha, look.behind, look.size
     if element.tag in ("body", "table", "thead", "tbody", "tfoot", "tr", "td", "th"):
         if written := element.get("bgcolor"):
@@ -1359,12 +1344,14 @@ def _html_look(element: Any, look: _Look) -> _Look:
             if rule.number is None:
                 return _Look("an opacity that could not be checked")
             fade = min(1.0, max(0.0, rule.number))
+    root = size if element.tag == "html" else look.root
+    if reason := _css_hides(rules, size, root):
+        return _Look(reason)
     if len(behind) > 20:
         return _Look("a style too long to check")
     fade *= look.fade
     if alpha * fade <= _ALPHA_SEEN:
         return _Look("zero opacity" if fade <= _ALPHA_SEEN else "transparent text")
-    root = size if element.tag == "html" else look.root
     return _Look(None, color, alpha, fade, behind, size, variables, root)
 
 
