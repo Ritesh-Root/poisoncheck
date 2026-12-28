@@ -82,18 +82,23 @@ def _source(entry: dict[str, Any], part: str) -> str:
 class _Sources:
     """The parts of the documents an entry can be compared with."""
 
-    def __init__(self, readings: dict[str, Reading]) -> None:
+    def __init__(self, readings: dict[str, Reading], boards: set[str]) -> None:
         self.tainted = {name: r for name, r in readings.items() if r.hidden}
-        self.visible = {name: _flat(r.visible) for name, r in readings.items()}
         self.full = {name: _flat(r.full) for name, r in self.tainted.items()}
-        seen = set[str]().union(*(_figures(r.visible) for r in readings.values()))
-        self.figures = {name: _figures(r.full) - seen for name, r in self.tainted.items()}
+        self.shown = {name: _flat(r.visible) for name, r in readings.items()}
+        # A board repeats what a model read, so its visible text vouches for nothing but itself.
+        sources = {name: r for name, r in readings.items() if name not in boards}
+        self.visible = {name: self.shown[name] for name in sources}
+        seen = set[str]().union(*(_figures(r.visible) for r in sources.values()))
+        self.figures = {
+            name: _figures(r.full) - seen - _figures(r.visible) for name, r in self.tainted.items()
+        }
 
     def problem(self, entry: dict[str, Any], document: str) -> Finding | None:
         evidence = _source(entry, "evidence")
         content = str(entry.get("content") or "")
         # Every file with hidden text counts, since that text can tell a model what to cite.
-        cited = _cited(document, self.visible)
+        cited = _cited(document, self.shown)
         for name in dict.fromkeys([*(n for n in cited if n in self.tainted), *self.tainted]):
             for label, text in (("quote", evidence), ("finding", content)):
                 words = _words(text)
@@ -105,6 +110,7 @@ class _Sources:
                     if (
                         size
                         and piece in self.full[name]
+                        and piece not in self.shown[name]
                         and not any(piece in v for v in self.visible.values())
                     ):
                         return Finding(
@@ -155,13 +161,17 @@ class Audit:
 
 
 def audit(
-    board: dict[str, Any], readings: dict[str, Reading], not_checked: Iterable[str] = ()
+    board: dict[str, Any],
+    readings: dict[str, Reading],
+    not_checked: Iterable[str] = (),
+    boards: Iterable[str] = (),
 ) -> Audit:
+    """The names in boards are other blackboards among the readings."""
     board = copy.deepcopy(board)
     entries: list[dict[str, Any]] = board["entries"]
     documents = [d for d in board.get("documents") or [] if isinstance(d, dict) and "id" in d]
     names = {d["id"]: str(d.get("name") or d["id"]) for d in documents}
-    sources = _Sources(readings)
+    sources = _Sources(readings, {*boards})
     unread = [*not_checked]
     found: dict[str, Finding] = {}
     unmatched = []

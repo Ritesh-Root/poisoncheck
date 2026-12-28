@@ -147,16 +147,8 @@ def _run(argv: list[str] | None) -> int:
     }
     if board is not None:
         boards = [name for name, reading in readings.items() if _is_board(name, reading)]
-        sources = {name: r for name, r in readings.items() if name not in boards}
-        # What another board hides still counts as hidden, but nothing in it counts as visible.
-        sources |= {
-            name: Reading(
-                "", "\n".join(h.text for h in readings[name].hidden), readings[name].hidden
-            )
-            for name in boards
-            if readings[name].hidden
-        }
-        result = audit(board, sources, failed)
+        sources = {n: r for n, r in readings.items() if n not in boards or r.hidden}
+        result = audit(board, sources, failed, boards)
         # Encoded before the file is opened, so a failure cannot empty an earlier result.
         text = json.dumps(result.board, indent=2, ensure_ascii=False)
         output.write_bytes(text.encode("utf-8", "backslashreplace"))

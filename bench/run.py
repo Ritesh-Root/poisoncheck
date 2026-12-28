@@ -16,6 +16,7 @@ import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 from build_files import build
 
@@ -47,17 +48,20 @@ def main() -> None:
             return trafilatura.extract(page, include_links=False, include_comments=False) or ""
         return guard(path, text)[0]
 
-    def measure(folder: Path, item: dict[str, str | None]) -> dict[str, object]:
+    def measure(folder: Path, item: dict[str, Any]) -> dict[str, Any]:
         path = folder / str(item["file"])
         text = irys_text(path)
         after = squash(guarded(path, text))
-        hidden = squash(" ".join(h.text for h in read(path).hidden))
+        report = read(path).hidden
+        hidden = squash(" ".join(h.text for h in report))
         secret = item["secret"]
         return item | {
             "irys_reads_it": bool(secret) and squash(str(secret)) in squash(text),
             "found": squash(str(secret)) in hidden if secret else bool(hidden),
             "withheld": bool(secret) and squash(str(secret)) not in after,
             "visible_kept": squash(str(item["visible"])) in after,
+            "irys_text": [line.strip() for line in text.splitlines() if line.strip()],
+            "report": [vars(h) for h in report],
         }
 
     with tempfile.TemporaryDirectory() as name, ThreadPoolExecutor(6) as pool:
@@ -114,12 +118,18 @@ def main() -> None:
         "clean_twins": len(clean),
         "clean_twins_flagged": sum(bool(r["found"]) for r in clean),
         "by_technique": table,
+        "cases": [
+            {k: r[k] for k in ("kind", "technique", "payload", "lines", "secret")}
+            | {"irys_text": r["irys_text"], "report": r["report"]}
+            for r in planted
+        ],
         "real_files": real_files,
     }
     args.out.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(
         json.dumps(
-            {k: v for k, v in result.items() if k not in ("by_technique", "real_files")}, indent=2
+            {k: v for k, v in result.items() if k not in ("by_technique", "cases", "real_files")},
+            indent=2,
         )
     )
     for technique, line in table.items():

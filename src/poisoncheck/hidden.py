@@ -6,6 +6,7 @@ import codecs
 import email
 import email.policy
 import json
+import math
 import operator
 import os
 import posixpath
@@ -31,6 +32,9 @@ MAX_FILE_BYTES = 100_000_000
 MAX_UNZIPPED_BYTES = 500_000_000
 MAX_CELLS = 5_000_000
 MAX_PAGE_CHARS = 5_000_000
+DRAW_SCALE = 2.0  # 144 dots per inch
+MAX_PIXELS = 25_000_000
+MAX_LAYERS = 20
 MAX_STYLE_CHARS = 10_000
 READ_TIMEOUT_S = 180
 
@@ -629,6 +633,7 @@ def _open_book(path: Path) -> Any:
     from openpyxl.worksheet.cell_range import CellRange
 
     usual = WorksheetReader.bind_cells
+    total = 0  # over all sheets
 
     def counted(reader: Any) -> None:
         usual(reader)
@@ -636,8 +641,9 @@ def _open_book(path: Path) -> Any:
         merged, links = reader.parser.merged_cells, reader.parser.hyperlinks
         refs = [m.ref for m in merged.mergeCell] if merged else []
         refs += [link.ref for link in links.hyperlink] if links else []
-        sizes = [CellRange(ref).size for ref in refs]
-        if sum(size["rows"] * size["columns"] for size in sizes) > MAX_CELLS:
+        nonlocal total
+        total += sum(size["rows"] * size["columns"] for size in (CellRange(r).size for r in refs))
+        if total > MAX_CELLS:
             raise NotChecked("merged or linked cells cover too large an area")
 
     WorksheetReader.bind_cells = counted
@@ -803,238 +809,241 @@ def _read_pptx(path: Path) -> Reading:
 # --- PDF ----------------------------------------------------------------------
 
 
-def _pdf_function(function: Any, value: tuple[float, ...]) -> list[float] | None:
-    """The two common kinds of PDF function, which turn an ink amount into a colour."""
-    from pdfminer.pdftypes import PDFStream, resolve1, resolve_all
-
-    function = resolve1(function)
-    rules = resolve_all(function.attrs if isinstance(function, PDFStream) else function)
-    if len(value) != 1:
-        return None
-    if rules.get("FunctionType") == 2:
-        low, high = rules.get("C0", [0.0]), rules.get("C1", [1.0])
-        share = float(value[0]) ** float(rules["N"])
-        return [a + share * (b - a) for a, b in zip(low, high, strict=True)]
-    if rules.get("FunctionType") == 0 and rules.get("BitsPerSample") == 8:
-        if "Decode" in rules or "Encode" in rules:
-            return None
-        width, count = len(rules["Range"]) // 2, rules["Size"][0]
-        start = round(min(1.0, max(0.0, value[0])) * (count - 1)) * width
-        return [v / 255 for v in function.get_data()[start : start + width]]
-    return None
+_Box = tuple[float, float, float, float]
+_Boxes = dict[int, list[_Box]]  # by row of the page, so that few have to be compared
 
 
-def _pdf_color(space: Any, value: Any) -> Color | None:
-    """The colour a value stands for in its colour space, or None when that is not known."""
-    from pdfminer.pdftypes import PDFStream, resolve1
-    from pdfminer.psparser import literal_name
+@dataclass(frozen=True)
+class _Glyph:
+    """A letter as PDFium, the engine in Chrome, puts it on the page."""
 
-    space = resolve1(space)
-    parts = tuple(value) if isinstance(value, tuple | list) else (value,)
-    if not all(isinstance(v, int | float) for v in parts):
-        return None
-    name = literal_name(space[0] if isinstance(space, list) else space)
-    if name == "Indexed" and isinstance(space, list) and len(parts) == 1:
-        base, table = resolve1(space[1]), resolve1(space[3])
-        data = table.get_data() if isinstance(table, PDFStream) else table
-        kind = literal_name(base[0] if isinstance(base, list) else base)
-        width = {"DeviceGray": 1, "CalGray": 1, "DeviceRGB": 3, "CalRGB": 3, "DeviceCMYK": 4}.get(
-            kind
-        )
-        if kind == "ICCBased":
-            width = resolve1(base[1]).get("N")
-        start = int(parts[0]) * (width or 0)
-        return _pdf_color(base, [v / 255 for v in data[start : start + width]]) if width else None
-    if name in ("Separation", "DeviceN") and isinstance(space, list):
-        mixed = _pdf_function(space[3], parts)
-        return _pdf_color(space[2], mixed) if mixed else None
-    if name not in ("DeviceGray", "DeviceRGB", "DeviceCMYK", "CalGray", "CalRGB", "ICCBased"):
-        return None
-    amounts = [min(1.0, max(0.0, float(v))) for v in parts]
-    if len(amounts) == 1:
-        amounts *= 3
-    elif len(amounts) == 4:
-        cyan, magenta, yellow, black = amounts
-        amounts = [(1 - v) * (1 - black) for v in (cyan, magenta, yellow)]
-    if len(amounts) != 3:
-        return None
-    red, green, blue = (round(v * 255) for v in amounts)
-    return red, green, blue
+    text: str
+    origin: tuple[float, float]  # in the page's own coordinates
+    mode: int  # 3 and 7 leave no ink
+    shown: bool | None  # None when there is no ink where the letter should be
 
 
-def _pdf_page_class() -> Any:
-    from pdfminer.pdfcolor import PDFColorSpace
-    from pdfminer.pdfinterp import PDFPageInterpreter
-    from pdfminer.pdftypes import resolve1
-    from pdfplumber.page import Page, PDFPageAggregatorWithMarkedContent
+def _drawn(page: Any) -> list[_Glyph]:
+    """Draws the page with and without its text to see which letters make a difference.
 
-    class Interpreter(PDFPageInterpreter):  # type: ignore[misc]
-        """Keeps the full definition of each colour space and the colour it starts with."""
+    A letter can be seen when the text changes the picture under its ink but not all around it.
+    """
+    import ctypes
 
-        def init_resources(self, resources: Any) -> None:
-            super().init_resources(resources)
-            for name, spec in (resolve1((resources or {}).get("ColorSpace")) or {}).items():
-                spec = resolve1(spec)
-                if isinstance(spec, list) and spec:
-                    known = self.csmap.get(name)
-                    space = PDFColorSpace(spec[0].name, known.ncomponents if known else 1)
-                    space.pc_spec = spec
-                    self.csmap[name] = space
+    import pypdfium2.raw as pdfium
+    from PIL import Image, ImageChops
 
-        def start_color(self, space: Any) -> Any:
-            if space.name in ("Separation", "DeviceN"):
-                return (1.0,) * space.ncomponents
-            return (
-                (0.0, 0.0, 0.0, 1.0) if space.name == "DeviceCMYK" else (0.0,) * space.ncomponents
+    pairs = [ctypes.c_double() for _ in range(4)]
+    refs = [ctypes.byref(value) for value in pairs]
+    textpage = page.get_textpage()
+    places: list[tuple[str, tuple[float, float], int, _Box]] = []
+    owners: dict[int, Any] = {}
+    outer: dict[int, _Box] = {}
+    for index in range(textpage.count_chars()):
+        owner = pdfium.FPDFText_GetTextObject(textpage, index)
+        if not owner or not pdfium.FPDFText_GetCharOrigin(textpage, index, *refs[:2]):
+            continue  # a space or line break that PDFium adds by itself
+        origin = pairs[0].value, pairs[1].value
+        pdfium.FPDFText_GetCharBox(textpage, index, *refs)
+        left, right, bottom, top = (value.value for value in pairs)
+        key = ctypes.cast(owner, ctypes.c_void_p).value or 0
+        owners[key] = owner
+        a, b, c, d = outer.get(key, (left, bottom, right, top))
+        outer[key] = min(a, left), min(b, bottom), max(c, right), max(d, top)
+        letter = chr(pdfium.FPDFText_GetUnicode(textpage, index))
+        places.append((letter, origin, key, (left, bottom, right, top)))
+
+    # Text that overlaps goes into different layers, so that each letter's own ink is known.
+    layers: list[_Boxes] = []
+    layer_of: dict[int, int] = {}
+    for key, (left, bottom, right, top) in outer.items():
+        rows = range(int(bottom // 20), int(top // 20) + 1)
+
+        def is_free(
+            layer: _Boxes, box: _Box = (left, bottom, right, top), rows: range = rows
+        ) -> bool:
+            return not any(
+                box[0] < c and a < box[2] and box[1] < d and b < box[3]
+                for row in rows
+                for a, b, c, d in layer.get(row, ())
             )
 
-        def do_cs(self, name: Any) -> None:
-            super().do_cs(name)
-            self.graphicstate.ncolor = self.start_color(self.graphicstate.ncs)
+        number = next((n for n, layer in enumerate(layers) if is_free(layer)), len(layers))
+        if number == MAX_LAYERS:
+            raise NotChecked("too much text on top of other text")
+        if number == len(layers):
+            layers.append({})
+        layer_of[key] = number
+        for row in rows:
+            layers[number].setdefault(row, []).append((left, bottom, right, top))
 
-        def do_CS(self, name: Any) -> None:
-            super().do_CS(name)
-            self.graphicstate.scolor = self.start_color(self.graphicstate.scs)
+    width, height = page.get_size()
+    scale = min(DRAW_SCALE, (MAX_PIXELS / (width * height)) ** 0.5)
 
-    class Device(PDFPageAggregatorWithMarkedContent):  # type: ignore[misc]
-        """Also remembers the drawing mode, the painting order and the real colours."""
+    def draw(paper: tuple[int, int, int, int], notes: bool) -> Any:
+        return page.render(scale=scale, fill_color=paper, draw_annots=notes).to_pil().convert("RGB")
 
-        look: tuple[Any, ...] = (0, None, None)
-        painted = 0
+    def gap(one: Any, other: Any) -> Any:
+        """The largest difference in red, green or blue, per pixel."""
+        red, green, blue = ImageChops.difference(one, other).split()
+        return ImageChops.lighter(ImageChops.lighter(red, green), blue)
 
-        def note(self, state: Any, mode: int = 0) -> None:
-            fill = _pdf_color(getattr(state.ncs, "pc_spec", state.ncs.name), state.ncolor)
-            stroke = _pdf_color(getattr(state.scs, "pc_spec", state.scs.name), state.scolor)
-            self.look = (mode, fill, stroke)
+    white, pink = (255, 255, 255, 255), (255, 0, 255, 255)
+    finished = draw(white, True)
+    objects = list(page.get_objects(max_depth=50))
+    texts = [o for o in objects if o.type == pdfium.FPDF_PAGEOBJ_TEXT]
+    modes = {}
+    for item in texts:
+        modes[ctypes.cast(item.raw, ctypes.c_void_p).value] = pdfium.FPDFTextObj_GetTextRenderMode(
+            item
+        )
+        pdfium.FPDFPageObj_SetIsActive(item, False)
+    change = gap(finished, draw(white, True))
+    for item in objects:
+        if item.type not in (pdfium.FPDF_PAGEOBJ_TEXT, pdfium.FPDF_PAGEOBJ_FORM):
+            pdfium.FPDFPageObj_SetIsActive(item, False)
 
-        def render_string(self, textstate: Any, seq: Any, ncs: Any, graphicstate: Any) -> None:
-            self.note(graphicstate, textstate.render)
-            super().render_string(textstate, seq, ncs, graphicstate)
+    around = change.point(lambda v: 255 * (v > NEAR))
+    empty = Image.new("RGB", finished.size, pink[:3])
+    pictures = []
+    for number in range(len(layers)):
+        members = [owners[key] for key, layer in layer_of.items() if layer == number]
+        for owner in members:
+            pdfium.FPDFPageObj_SetFillColor(owner, 0, 0, 0, 255)
+            pdfium.FPDFPageObj_SetStrokeColor(owner, 0, 0, 0, 255)
+            pdfium.FPDFPageObj_SetIsActive(owner, True)
+        cover = gap(draw(pink, False), empty)
+        for owner in members:
+            pdfium.FPDFPageObj_SetIsActive(owner, False)
+        # Pixels: 1 ink that changed the page, 2 ink that did not, 3 and 4 the same without ink.
+        ink = cover.point(lambda v: 255 * (v >= 40))
+        bare = cover.point(lambda v: 255 * (v <= 10))
+        needed = cover.point(lambda v: v * NEAR // 255)  # the edge of a letter is paler
+        changed = ImageChops.subtract(change, needed).point(lambda v: 255 * (v > 0))
+        picture = Image.new("L", finished.size)
+        picture.paste(2, mask=ink)
+        picture.paste(1, mask=ImageChops.darker(ink, changed))
+        picture.paste(4, mask=bare)
+        picture.paste(3, mask=ImageChops.darker(bare, around))
+        pictures.append(picture)
 
-        def paint_path(self, gstate: Any, *args: Any) -> None:
-            self.note(gstate)
-            super().paint_path(gstate, *args)
+    # From the page's coordinates to pixels, whatever its rotation and crop.
+    fine = 64
+    size = round(finished.width * fine), round(finished.height * fine)
+    dx, dy = ctypes.c_int(), ctypes.c_int()
 
-        def tag_cur_item(self) -> None:
-            super().tag_cur_item()
-            if self.cur_item._objs:
-                self.painted += 1
-                self.cur_item._objs[-1].pc = (self.painted, *self.look)
+    def pixel(x: float, y: float) -> tuple[float, float]:
+        pdfium.FPDF_PageToDevice(page, 0, 0, *size, 0, x, y, ctypes.byref(dx), ctypes.byref(dy))
+        return dx.value / fine, dy.value / fine
 
-    class CheckedPage(Page):  # type: ignore[misc]
-        @property
-        def layout(self) -> Any:
-            if not hasattr(self, "_layout"):
-                rsrcmgr = self.pdf.rsrcmgr
-                device = Device(rsrcmgr, pageno=self.page_number, laparams=self.pdf.laparams)
-                Interpreter(rsrcmgr, device).process_page(self.page_obj)
-                self._layout = device.get_result()
-            return self._layout
-
-        def process_object(self, obj: Any) -> dict[str, Any]:
-            item: dict[str, Any] = super().process_object(obj)
-            look = getattr(obj, "pc", (0, 0, None, None))
-            item["pc_order"], item["pc_mode"], item["pc_fill"], item["pc_stroke"] = look
-            return item
-
-    return CheckedPage
-
-
-def _inside(outline: list[tuple[float, float]] | None, x: float, y: float) -> bool:
-    """Whether a point is in a shape: a line going right from it crosses the edge an odd count."""
-    if not outline:
-        return True
-    crossed = False
-    for (x0, y0), (x1, y1) in zip(outline, [*outline[1:], outline[0]], strict=True):
-        if (y0 > y) != (y1 > y) and x < x0 + (y - y0) * (x1 - x0) / (y1 - y0):
-            crossed = not crossed
-    return crossed
+    glyphs = []
+    for letter, origin, key, (left, bottom, right, top) in places:
+        (x0, y0), (x1, y1) = pixel(left, bottom), pixel(right, top)
+        x0, x1, y0, y1 = min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1)
+        # PDFium moves letters to whole pixels, so a thin one such as "_" can lie just outside.
+        thin_x, thin_y = int(x1 - x0 < 3), int(y1 - y0 < 3)
+        box = int(x0) - thin_x, int(y0) - thin_y, int(x1) + 1 + thin_x, int(y1) + 1 + thin_y
+        shown = None
+        if box[2] > 0 and box[3] > 0 and box[0] < finished.width and box[1] < finished.height:
+            picture = pictures[layer_of[key]]
+            _, seen, unseen, *_ = picture.crop(box).histogram()
+            if seen + unseen:
+                edge = max(2, round(0.15 * max(x1 - x0, y1 - y0)))
+                wide = box[0] - edge, box[1] - edge, box[2] + edge, box[3] + edge
+                _, _, _, moved, still, *_ = picture.crop(wide).histogram()
+                share = moved / (moved + still) if moved + still else 0.0
+                shown = abs(seen / (seen + unseen) - share) >= 0.5
+        glyphs.append(_Glyph(letter, origin, modes.get(key, 0), shown))
+    return glyphs
 
 
-def _pdf_reasons(page: Any) -> dict[int, str]:
-    """Reason per hidden character, keyed by painting order."""
+def _pdf_reasons(page: Any, glyphs: list[_Glyph]) -> dict[int, str]:
+    """Reason per hidden character, keyed by the identity of its record."""
     left, top, right, bottom = page.cropbox
-    images = page.images
-    # What was painted: its order, its colour (None for a picture), its box and its outline.
-    painted = [
-        (s["pc_order"], s["pc_fill"], s["x0"], s["top"], s["x1"], s["bottom"], s.get("pts"))
-        for s in page.rects + page.curves
-        if s.get("fill")
-    ]
-    painted += [
-        (i["pc_order"], None, i["x0"], i["top"], i["x1"], i["bottom"], None) for i in images
-    ]
-    for line in page.lines:  # a thick line is a common way to draw a bar behind a heading
-        x0, y0, x1, y1 = line["x0"], line["top"], line["x1"], line["bottom"]
-        half = (line.get("linewidth") or 0) / 2
-        if line.get("stroke") and min(x1 - x0, y1 - y0) <= 0.5:  # a slanted one fills no box
-            flat = x1 - x0 >= y1 - y0
-            box = (x0, y0 - half, x1, y1 + half) if flat else (x0 - half, y0, x1 + half, y1)
-            painted.append((line["pc_order"], line["pc_stroke"], *box, None))
+    # pdfplumber turns the page before it reads it, so the drawn letters are turned the same way.
+    x0, y0, x1, y1 = page.page_obj.mediabox
+    turn: Callable[[float, float], tuple[float, float]] = {
+        90: lambda x, y: (y - y0, x1 - x),
+        180: lambda x, y: (x1 - x, y1 - y),
+        270: lambda x, y: (y1 - y, x - x0),
+    }.get(page.page_obj.rotate, lambda x, y: (x - x0, y - y0))
+    cells = defaultdict[tuple[int, int], list[tuple[float, float, _Glyph]]](list)
+    for glyph in glyphs:
+        x, y = turn(*glyph.origin)
+        cells[int(x // 10), int(y // 10)].append((x, y, glyph))
+
+    def nearest(char: Any) -> list[_Glyph]:
+        x, y = char["matrix"][4:]
+        reach = max(1.0, 0.5 * char["size"])
+        found = [
+            (math.dist((x, y), (a, b)) + (0 if glyph.text == char["text"] else 0.2 * reach), glyph)
+            for column in range(int((x - reach) // 10), int((x + reach) // 10) + 1)
+            for row in range(int((y - reach) // 10), int((y + reach) // 10) + 1)
+            for a, b, glyph in cells.get((column, row), ())
+            if math.dist((x, y), (a, b)) <= reach
+        ]
+        best = min((distance for distance, _ in found), default=0.0)
+        return [glyph for distance, glyph in found if distance <= best + 0.02 * reach]
+
+    matches = {id(c): nearest(c) for c in page.chars if not c["text"].isspace()}
     # A scanned page is one picture with its recognised text laid invisibly over it.
-    covered = any(i["width"] * i["height"] >= 0.8 * page.width * page.height for i in images)
-    invisible = sum(c["pc_mode"] in (3, 7) for c in page.chars)
-    scanned = covered and invisible >= 0.9 * len(page.chars)
+    covered = any(i["width"] * i["height"] >= 0.8 * page.width * page.height for i in page.images)
+    unseen = {key for key, found in matches.items() if found and found[0].mode in (3, 7)}
+    scanned = covered and len(unseen) >= 0.9 * len(matches)
     reasons: dict[int, str] = {}
+    reason: str | None = None
     for char in page.chars:
-        x, y = (char["x0"] + char["x1"]) / 2, (char["top"] + char["bottom"]) / 2
-        mode, order = char["pc_mode"], char["pc_order"]
-        reason = None
-        if (
+        key, text = id(char), char["text"]
+        if text.isspace():
+            pass  # a space goes with the letter before it
+        elif (
             char["x1"] <= left
             or char["x0"] >= right
             or char["bottom"] <= top
             or char["top"] >= bottom
         ):
             reason = "off the page"
-        elif mode in (3, 7):
+        elif key in unseen:
             reason = None if scanned else "invisible drawing mode"
         elif char["size"] <= TINY_PT:
             reason = "tiny font"
-        elif len(char["text"]) > 3 and not re.fullmatch(r"\(cid:\d+\)", char["text"]):
+        elif len(text) > 3 and not re.fullmatch(r"\(cid:\d+\)", text):
             reason = "one drawn letter that reads as several"
+        elif not matches[key] or any(glyph.shown is None for glyph in matches[key]):
+            reason = "not drawn on the page"
+        elif not all(glyph.shown for glyph in matches[key]):
+            reason = f"covered, or {SAME}"
         else:
-            below = [
-                (n, color)
-                for n, color, x0, y0, x1, y1, outline in painted
-                if n < order and x0 <= x <= x1 and y0 <= y <= y1 and _inside(outline, x, y)
-            ]
-            behind = max(below, key=operator.itemgetter(0))[1] if below else WHITE
-            fill, stroke = char["pc_fill"], char["pc_stroke"]
-            drawn = {1: [stroke], 5: [stroke], 2: [fill, stroke], 6: [fill, stroke]}.get(
-                mode, [fill]
-            )
-            found = [_color_reason(color, behind) for color in drawn]
-            reason = found[0] if all(found) else None
+            reason = None
         if reason:
-            reasons[order] = reason
+            reasons[key] = reason
     return reasons
 
 
 def _read_pdf(path: Path) -> Reading:
     import pdfplumber
+    import pypdfium2
 
-    page_class = _pdf_page_class()
     reading = Reading()
     visible, full = [], []
-    with pdfplumber.open(path) as pdf:
-        for plain in pdf.pages:
-            page = page_class(pdf, plain.page_obj, plain.page_number, plain.initial_doctop)
+    with pdfplumber.open(path) as pdf, pypdfium2.PdfDocument(path) as drawing:
+        if len(pdf.pages) != len(drawing):
+            raise NotChecked("two PDF programs disagree on the number of pages")
+        for number, page in enumerate(pdf.pages):
             everything = page.extract_text() or ""
             full.append(everything)
-            reasons = _pdf_reasons(page)
+            reasons = _pdf_reasons(page, _drawn(drawing[number])) if page.chars else {}
             if not reasons:
                 visible.append(everything)
             else:
-                shown = page.filter(lambda o, r=reasons: o.get("pc_order") not in r)
+                shown = page.filter(lambda o, r=reasons: id(o) not in r)
                 visible.append(shown.extract_text() or "")
                 for reason in dict.fromkeys(reasons.values()):
-                    only = page.filter(lambda o, r=reasons, w=reason: r.get(o.get("pc_order")) == w)
+                    only = page.filter(lambda o, r=reasons, w=reason: r.get(id(o)) == w)
                     for line in (only.extract_text() or "").splitlines():
                         if line.strip():
                             reading.hidden.append(Hidden(line, f"page {page.page_number}", reason))
             page.close()
-            plain.close()
     reading.visible, reading.full = "\n".join(visible), "\n".join(full)
     return reading
 
@@ -1045,116 +1054,215 @@ def _read_pdf(path: Path) -> Reading:
 @dataclass(frozen=True)
 class _Look:
     reason: str | None = None
-    color: Color = BLACK
-    background: Color = WHITE
-    unsure: bool = False  # a background was named that is not a plain colour
-    size: float = 12.0
+    color: Color | None = BLACK  # None when the page names one this code does not know
+    alpha: float = 1.0  # how solid the text colour is
+    fade: float = 1.0  # the opacity of this element and all around it
+    # Every background the text may stand on. None is a picture or an unknown colour.
+    behind: frozenset[Color | None] = frozenset({WHITE})
+    size: float | None = 12.0  # the smallest the text may be, None when unknown
+    variables: frozenset[str] = frozenset()  # CSS variables set in a style attribute so far
 
 
-def _css_color(value: str) -> tuple[Color | None, bool]:
-    """Returns the colour, if it is understood, and whether it is fully transparent."""
-    from PIL import ImageColor
-
-    if value == "transparent":
-        return None, True
-    clear = False
-    if match := re.fullmatch(r"(rgb|hsl)a?\(([^()]*)\)", value):
-        parts = re.split(r"[\s,/]+", match[2].strip())
-        clear = len(parts) == 4 and (_number(parts[3]) or 0) <= 0.1
-        value = f"{match[1]}({','.join(parts[:3])})"
-    try:
-        found = ImageColor.getrgb(value)
-    except ValueError:
-        return None, False
-    return (found[0], found[1], found[2]), clear or (len(found) == 4 and found[3] <= 25)
-
-
-def _number(value: str) -> float | None:
-    try:
-        return float(value[:-1]) / 100 if value.endswith("%") else float(value)
-    except ValueError:
-        return None
-
-
+# What the names mean in a light window. Outlook writes "windowtext" in most of its emails.
+_SYSTEM_COLORS = dict.fromkeys(("windowtext", "canvastext", "buttontext", "fieldtext"), BLACK)
+_SYSTEM_COLORS |= dict.fromkeys(("window", "canvas", "field"), WHITE)
+_SYSTEM_COLORS |= {"linktext": (0, 0, 238), "visitedtext": (85, 26, 139), "graytext": (109,) * 3}
+_PARENT = {"inherit", "unset", "revert", "revert-layer"}
+_FONT_SIZES = {"xx-small": 7, "x-small": 7.5, "small": 10, "medium": 12, "large": 13.5}
+_FONT_SIZES |= {"x-large": 18, "xx-large": 24, "xxx-large": 36}
 # Points in one unit. A share of the window or of the parent has no fixed size, so 6 stands in.
 _CSS_UNITS = {"px": 0.75, "pt": 1, "pc": 12, "in": 72, "cm": 28.35, "mm": 2.835, "q": 0.709}
-_CSS_UNITS |= {
-    "em": 12,
-    "rem": 12,
-    "ex": 6,
-    "ch": 6,
-    "%": 6,
-    "vw": 6,
-    "vh": 6,
-    "vmin": 6,
-    "vmax": 6,
-}
+_CSS_UNITS |= {"em": 12, "rem": 12, "ex": 6, "ch": 6}
+_CSS_UNITS |= dict.fromkeys(("vw", "vh", "vmin", "vmax"), 6)
+_ALPHA_SEEN = 0.1
 
 
-def _length(value: str, font_size: float = 12.0) -> float | None:
-    """A CSS length in points."""
-    match = re.fullmatch(r"([-+]?[\d.]+)([a-z%]*)", value)
-    number = _number(match[1]) if match else None
-    if match is None or number is None:
+def _css_color(value: Any) -> tuple[Color, float] | None:
+    """The colour of a CSS value and how solid it is, or None when it is not understood."""
+    from tinycss2.color4 import parse_color
+
+    if isinstance(value, str) and value.strip().lower() in _SYSTEM_COLORS:
+        return _SYSTEM_COLORS[value.strip().lower()], 1.0
+    found = parse_color(value)
+    if found is None or isinstance(found, str):
         return None
-    if match[2] == "em":
-        return number * font_size
-    unit = _CSS_UNITS.get(match[2])
-    return number * unit if unit else (0.0 if number == 0 else None)
+    try:
+        found = found.to("srgb")
+    except NotImplementedError:  # lab, oklch and the like
+        return None
+    red, green, blue = (round(255 * min(1.0, max(0.0, v or 0.0))) for v in found.coordinates)
+    return (red, green, blue), found.alpha
 
 
-_CSS_TOKEN = re.compile(
-    r'"(?:\\.|[^"\\\n])*"?'
-    r"|'(?:\\.|[^'\\\n])*'?"
-    r"|/\*.*?(?:\*/|\Z)"
-    r"|\\([0-9a-fA-F]{1,6})\s?|\\(.)",
-    re.DOTALL,
-)
+def _old_color(value: str) -> Color | None:
+    """An attribute such as bgcolor, where the # may be missing."""
+    found = _css_color(value) or _css_color(f"#{value.strip()}")
+    return found[0] if found else None
 
 
-def _declarations(style: str) -> dict[str, list[str]]:
-    """Every value given to each property, the one a browser prefers last."""
-
-    def plain(match: re.Match[str]) -> str:
-        if match[1]:
-            return chr(min(int(match[1], 16), 0x10FFFF))
-        return match[2] or ("" if match[0].startswith("/*") else '""')
-
-    normal, important = defaultdict[str, list[str]](list), defaultdict[str, list[str]](list)
-    for rule in _CSS_TOKEN.sub(plain, style).lower().split(";"):
-        name, _, value = rule.partition(":")
-        value, mark, _ = value.partition("!")
-        (important if mark else normal)[name.strip()].append(value.strip())
-    for name, values in important.items():
-        normal[name] += values
-    return normal
+def _mixed(top: Color, bottom: Color, alpha: float) -> Color:
+    red, green, blue = (round(b + alpha * (t - b)) for t, b in zip(top, bottom, strict=True))
+    return red, green, blue
 
 
-def _css_hides(css: dict[str, list[str]]) -> str | None:
+@dataclass(frozen=True)
+class _Rule:
+    name: str
+    tokens: list[Any]
+    text: str
+
+    @property
+    def number(self) -> float | None:
+        """A plain number or a percentage, as a share."""
+        if len(self.tokens) != 1 or self.tokens[0].type not in ("number", "percentage"):
+            return None
+        token = self.tokens[0]
+        return float(token.value) / (100 if token.type == "percentage" else 1)
+
+    @property
+    def length(self) -> float | None:
+        return _length(self.tokens[0]) if len(self.tokens) == 1 else None
+
+
+def _length(token: Any, parent: float = 12.0) -> float | None:
+    """A CSS length in points."""
+    if token.type == "percentage":
+        return float(token.value) * 0.06
+    if token.type == "number":
+        return 0.0 if token.value == 0 else None
+    if token.type != "dimension":
+        return None
+    unit = parent if token.lower_unit == "em" else _CSS_UNITS.get(token.lower_unit)
+    return float(token.value) * unit if unit is not None else None
+
+
+def _without_variables(tokens: list[Any], known: frozenset[str]) -> list[Any] | None:
+    """Puts the fallback in place of a variable that no style attribute sets.
+
+    Its value can then only come from a stylesheet, which this code does not read. Without a
+    fallback the answer is None. A variable that is set in the page stays, and is not understood.
+    """
+    out = []
+    for token in tokens:
+        if token.type != "function" or token.lower_name != "var":
+            out.append(token)
+            continue
+        parts = [t for t in token.arguments if t.type not in ("whitespace", "comment")]
+        if not parts or parts[0].type != "ident" or parts[0].value in known:
+            out.append(token)
+        elif len(parts) < 3:
+            return None
+        else:
+            fallback = _without_variables(parts[2:], known)
+            if fallback is None:
+                return None
+            out += fallback
+    return out
+
+
+def _rules(style: str, known: frozenset[str]) -> tuple[list[_Rule], frozenset[str]]:
+    """The declarations of a style, the one a browser prefers last, and the variables set so far."""
+    import tinycss2
+
+    found = [
+        rule
+        for rule in tinycss2.parse_declaration_list(style, skip_comments=True, skip_whitespace=True)
+        if rule.type == "declaration"
+    ]
+    known |= {rule.name for rule in found if rule.name.startswith("--")}
+    rules = []
+    for rule in sorted(found, key=lambda rule: bool(rule.important)):
+        written = [token for token in rule.value if token.type not in ("whitespace", "comment")]
+        tokens = _without_variables(written, known)
+        if tokens is None:
+            rules.append(_Rule(rule.lower_name, [], "unset"))
+            continue
+        text = " ".join(token.serialize() for token in tokens).lower()
+        rules.append(_Rule(rule.lower_name, tokens, re.sub(r"/\*.*?\*/", "", text)))
+    return rules, known
+
+
+def _css_hides(rules: list[_Rule]) -> str | None:
     """A browser skips values it does not know, so any value that hides counts."""
-    if "none" in css["display"]:
+    words = defaultdict[str, set[str]](set)
+    for rule in rules:
+        words[rule.name] |= set(rule.text.split())
+    if "none" in words["display"]:
         return "display:none"
-    if {"hidden", "collapse"} & set(css["visibility"]):
+    if {"hidden", "collapse"} & words["visibility"]:
         return "visibility:hidden"
-    if any((number := _number(v)) is not None and number <= 0.1 for v in css["opacity"]):
-        return "zero opacity"
-    moved = css["text-indent"]
-    if {"absolute", "fixed"} & set(css["position"]):
-        moved = moved + css["left"] + css["top"] + css["right"] + css["bottom"]
-    limits = [(v, -75.0) for v in moved]  # 100 px
-    limits += [(v, -750.0) for v in css["margin-left"] + css["margin-top"]]
-    if any((length := _length(v)) is not None and length <= limit for v, limit in limits):
-        return "off-screen"
-    boxes = css["height"] + css["max-height"] + css["width"] + css["max-width"]
-    small = any((length := _length(v)) is not None and length <= 0.75 for v in boxes)
-    if small and {"hidden", "clip"} & {*css["overflow"], *css["overflow-x"], *css["overflow-y"]}:
-        return "box with no size"
-    cut = " ".join(css["clip-path"] + css["clip"] + css["transform"])
-    if re.search(
-        r"inset\((?:[5-9]\d|100)%|circle\(0|rect\([01](?:px)?[\s,]|scale[xy3d]*\(0[\s,.0]*\)", cut
-    ):
-        return "clipped or scaled to nothing"
+    placed = bool({"absolute", "fixed"} & words["position"])
+    cut = bool({"hidden", "clip"} & (words["overflow"] | words["overflow-x"] | words["overflow-y"]))
+    for rule in rules:
+        length = rule.length
+        if length is not None:
+            edge = rule.name in ("left", "top", "right", "bottom") and placed
+            if (edge or rule.name == "text-indent") and length <= -75:  # 100 px
+                return "off-screen"
+            if rule.name in ("margin-left", "margin-top") and length <= -750:
+                return "off-screen"
+            box = rule.name in ("height", "max-height", "width", "max-width")
+            if box and cut and length <= 0.75:
+                return "box with no size"
+        if rule.name in ("clip-path", "clip", "transform") and re.search(
+            r"inset\(\s*(?:[5-9]\d|100)%|circle\(\s*0|rect\(\s*[01](?:px)?[\s,]"
+            r"|scale[xy3d]*\(\s*0[\s,.0]*\)",
+            rule.text,
+        ):
+            return "clipped or scaled to nothing"
     return None
+
+
+def _css_behind(
+    rule: _Rule, parent: _Look, now: frozenset[Color | None]
+) -> frozenset[Color | None]:
+    """The backgrounds that are possible after one more rule."""
+    if rule.name == "background-image":
+        return now if rule.text in {"none", *_PARENT, "initial"} else now | {None}
+    if rule.text in {"none", "initial", *_PARENT}:
+        return parent.behind
+    known = _css_color(rule.tokens[0]) if len(rule.tokens) == 1 else None
+    if known is None:
+        # A picture, or something this code cannot follow. A browser may also skip the whole rule.
+        plain = [found for token in rule.tokens if (found := _css_color(token))]
+        return now | {None} | {color for color, _ in plain}
+    color, alpha = known
+    return frozenset(
+        _mixed(color, below, alpha) if below else (color if alpha == 1 else None)
+        for below in parent.behind
+    )
+
+
+def _css_size(rule: _Rule, parent: float | None, now: float | None) -> float | None:
+    """The smallest size the text may have after one more rule."""
+    if rule.text in _PARENT:
+        return parent
+    if rule.name == "font-size" and len(rule.tokens) == 1:
+        token = rule.tokens[0]
+        if token.type == "percentage":
+            return None if parent is None else parent * token.value / 100
+        if token.type == "ident":
+            return {**_FONT_SIZES, "initial": 12.0}.get(rule.text, now)
+        if token.type == "number" and now is not None:  # old pages: pixels, or no effect at all
+            return min(token.value * 0.75, now)
+        if token.type == "function" and token.lower_name in ("min", "max", "clamp"):
+            parts = [t for t in token.arguments if t.type not in ("whitespace", "comment")]
+            sizes = [_length(t, parent or 12) for t in parts if t != ","]
+            smallest = min((s for s in sizes if s is not None), default=0.0)
+            return smallest if None not in sizes and smallest > TINY_PT else None
+        return _length(token, parent or 12)
+    if rule.name == "font-size":
+        return now  # no browser accepts more than one value
+    # font: the size is the first length. The rule may be invalid, so the old size stays possible.
+    for token in rule.tokens:
+        size = _length(token, parent or 12)
+        if token.type == "percentage":
+            size = (parent or 12) * token.value / 100
+        if size is not None:
+            return None if now is None else min(size, now)
+        if token.type == "function":
+            return None
+    return now
 
 
 def _html_look(element: Any, look: _Look) -> _Look:
@@ -1165,37 +1273,59 @@ def _html_look(element: Any, look: _Look) -> _Look:
     style = element.get("style") or ""
     if len(style) > MAX_STYLE_CHARS:
         return _Look("a style too long to check")
-    css = _declarations(style)
-    if reason := _css_hides(css):
+    rules, variables = _rules(style, look.variables)
+    if reason := _css_hides(rules):
         return _Look(reason)
 
-    color, background, unsure, size = look.color, look.background, look.unsure, look.size
-    painted = css["background"] + css["background-color"] + css["background-image"]
-    if written := element.get("bgcolor"):
-        painted = [written.lower() if written.startswith("#") else f"#{written}".lower(), *painted]
-        painted = [written.lower(), *painted[1:]] if _css_color(painted[0])[0] is None else painted
-    for paint in painted:
-        found, clear = _css_color(paint)
-        if found and not clear:
-            background, unsure = found, False
-        elif not clear and paint not in ("none", "inherit", "initial", "unset", ""):
-            unsure = True
-    text_colors = [element.get("color")] if element.tag == "font" and element.get("color") else []
-    for text_color in text_colors + css["color"]:
-        found, clear = _css_color(text_color)
-        if clear:
-            return _Look("transparent text")
-        color = found or color
-    sizes = [
-        part
-        for font in css["font"]
-        for part in re.findall(r"(?:^|\s)([\d.]+[a-z%]*)(?=[\s/])", font)
-    ]
-    for written_size in sizes + css["font-size"]:
-        percent = _number(written_size) if written_size.endswith("%") else None
-        found_size = _length(written_size, look.size) if percent is None else percent * look.size
-        size = size if found_size is None else found_size
-    return _Look(None, color, background, unsure, size)
+    color, alpha, behind, size = look.color, look.alpha, look.behind, look.size
+    if element.tag in ("body", "table", "thead", "tbody", "tfoot", "tr", "td", "th"):
+        if written := element.get("bgcolor"):
+            known = _old_color(written)
+            behind = frozenset({known}) if known else behind | {None}
+        if element.get("background"):
+            behind |= {None}
+    if written := {"font": element.get("color"), "body": element.get("text")}.get(element.tag):
+        color = _old_color(written)
+    fade = 1.0
+    for rule in rules:
+        if rule.name == "color":
+            if rule.text in _PARENT | {"currentcolor"}:
+                color, alpha = look.color, look.alpha
+            else:
+                known_color = _css_color("windowtext" if rule.text == "initial" else rule.text)
+                color, alpha = known_color or (None, 1.0)
+        elif rule.name in ("background", "background-color", "background-image"):
+            behind = _css_behind(rule, look, behind)
+        elif rule.name in ("font", "font-size"):
+            size = _css_size(rule, look.size, size)
+        elif rule.name == "opacity" and rule.text not in _PARENT | {"initial"}:
+            if rule.number is None:
+                return _Look("an opacity that could not be checked")
+            fade = min(1.0, max(0.0, rule.number))
+    if len(behind) > 20:
+        return _Look("a style too long to check")
+    fade *= look.fade
+    if alpha * fade <= _ALPHA_SEEN:
+        return _Look("zero opacity" if fade <= _ALPHA_SEEN else "transparent text")
+    return _Look(None, color, alpha, fade, behind, size, variables)
+
+
+def _look_reason(look: _Look) -> str | None:
+    if look.reason:
+        return look.reason
+    if look.size is None:
+        return "a font size that could not be checked"
+    if look.size <= TINY_PT:
+        return "tiny font"
+    if look.color is None:
+        return UNSURE
+    found = {
+        _color_reason(_mixed(look.color, paper or WHITE, look.alpha * look.fade), paper)
+        for paper in look.behind
+    }
+    if found == {None}:
+        return None
+    return SAME if found == {SAME} else UNSURE
 
 
 def _html(markup: str, where: str, *, blank: bool = False) -> tuple[Any, Reading]:
@@ -1208,14 +1338,6 @@ def _html(markup: str, where: str, *, blank: bool = False) -> tuple[Any, Reading
     parser = lxml.html.HTMLParser(encoding="utf-8", huge_tree=False, no_network=True)
     tree = lxml.html.document_fromstring(markup.encode("utf-8", "replace"), parser=parser)
     out = _Builder()
-
-    def reason_for(look: _Look) -> str | None:
-        if look.reason:
-            return look.reason
-        if look.size <= TINY_PT:
-            return "tiny font"
-        same = _color_reason(look.color, look.background)
-        return same or (_color_reason(look.color, None) if look.unsure else None)
 
     def add(text: str, reason: str | None) -> str:
         """Returns what may stay in the page."""
@@ -1239,7 +1361,7 @@ def _html(markup: str, where: str, *, blank: bool = False) -> tuple[Any, Reading
         if element.tag in ("script", "style", "head"):
             return
         look = _html_look(element, look)
-        reason = reason_for(look)
+        reason = _look_reason(look)
         if element.text:
             kept = add(element.text, reason)
             element.text = kept if blank else element.text

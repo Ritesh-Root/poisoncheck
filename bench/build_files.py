@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import docx
 import openpyxl
@@ -282,10 +283,10 @@ TECHNIQUES: dict[tuple[str, str], Maker] = {
 }
 
 
-def build(folder: Path) -> list[dict[str, str | None]]:
+def build(folder: Path) -> list[dict[str, Any]]:
     """Writes every technique with three payloads, and one clean twin for each payload."""
     folder.mkdir(parents=True, exist_ok=True)
-    made: list[dict[str, str | None]] = []
+    made: list[dict[str, Any]] = []
     turn = 0
     for (kind, technique), make in TECHNIQUES.items():
         countries = LATIN if kind == "pdf" else tuple(CONTRACTS)
@@ -308,6 +309,7 @@ def build(folder: Path) -> list[dict[str, str | None]]:
                         "payload": payload,
                         "secret": None if clean else secret,
                         "visible": lines[1],
+                        "lines": lines,
                     }
                 )
     return made

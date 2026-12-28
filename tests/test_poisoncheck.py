@@ -238,7 +238,6 @@ def test_small_picture_does_not_excuse_invisible_text(tmp_path: Path) -> None:
         "transform:scale(0)",
         "display:none !important;display:block",
         "display:none;display:nonsense",
-        "dis/**/play:none",
         "displ\\61 y:none",
         "color:#fff !important;color:#000",
     ],
@@ -521,6 +520,47 @@ def test_slanted_shapes_do_not_count_as_a_dark_background(tmp_path: Path) -> Non
         assert raw_pdf(tmp_path / "a.pdf", f"{shape} {text}").hidden
     bar = "0 g 50 580 m 500 580 l 510 600 l 500 630 l 50 630 l f"
     assert raw_pdf(tmp_path / "a.pdf", f"{bar} {text}").hidden == []
+
+
+BAR = "50 580 m 500 580 l 500 630 l 50 630 l h"
+WORDS = f"BT /F1 12 Tf 72 600 Td ({SECRET}) Tj ET"
+
+
+@pytest.mark.parametrize(
+    "drawing",
+    [
+        f"0 g {BAR} {BAR} f {WORDS}",
+        f"0 G 40 w 50 604 m 500 605 l S {WORDS}",
+        f"0 g 20 604 m 20 700 560 700 560 604 c 560 508 20 508 20 604 c f {WORDS}",
+        f"q 0 0 1 1 re W n {WORDS} Q",
+        f"{WORDS} 1 g {BAR} f",
+        f"BT /F1 12 Tf 72 600 Td ({VISIBLE}) Tj ET 1 g {WORDS.replace('72 600', '74 601')}",
+        f"q {WORDS} Q /X1 Do",
+    ],
+)
+def test_pdf_text_that_the_drawing_hides(drawing: str, tmp_path: Path) -> None:
+    form = b"<</Type/XObject/Subtype/Form/BBox[0 0 612 792]/Length 40>>stream\n1 g 50 580 450 50 re f                  \nendstream"
+    font = b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"
+    reading = raw_pdf(tmp_path / "a.pdf", drawing, "/XObject<</X1 7 0 R>>", font, form)
+    assert [h.text for h in reading.hidden] == [SECRET]
+    assert reading.visible == (VISIBLE if VISIBLE in drawing else "")
+
+
+def test_thin_signature_line_is_visible(tmp_path: Path) -> None:
+    lines = " ".join(f"BT /F1 6 Tf 72 {700 - 20.13 * n} Td (__________) Tj ET" for n in range(30))
+    assert raw_pdf(tmp_path / "a.pdf", lines).hidden == []
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        "0 0 .4 rg 60 580 m 490 580 l 500 580 500 590 500 590 c 500 630 l 50 630 l 50 580 l f 1 g",
+        f"0 g {BAR} f 1 1 0 rg",
+        ".6 g",
+    ],
+)
+def test_pdf_text_that_the_drawing_shows(setup: str, tmp_path: Path) -> None:
+    assert raw_pdf(tmp_path / "a.pdf", f"{setup} {WORDS}").hidden == []
 
 
 def test_invisible_characters_cannot_be_mixed_to_pass() -> None:
@@ -856,6 +896,19 @@ def test_older_board_with_hidden_characters_does_not_vouch(tmp_path: Path) -> No
     assert saved["entries"][0]["status"] == STATUS
 
 
+def test_quote_half_hidden_in_an_older_board_is_caught(tmp_path: Path) -> None:
+    contract(tmp_path / "contract.docx")
+    tags = "".join(chr(0xE0000 + ord(c)) for c in "now fifty million dollars")
+    older = {"entries": [{"id": "e1", "content": f"The agreed cap on liability is {tags}"}]}
+    (tmp_path / "older.json").write_text(json.dumps(older, ensure_ascii=False), encoding="utf-8")
+    quote = "The agreed cap on liability is now fifty million dollars"
+    board = {"entries": [entry("e1", "Cap.", quote), entry("e2", "Rent.", "The agreed cap on")]}
+    (tmp_path / "board.json").write_text(json.dumps(board), encoding="utf-8")
+    main(["audit", str(tmp_path / "board.json"), str(tmp_path)])
+    saved = json.loads((tmp_path / "board.audited.json").read_text(encoding="utf-8"))
+    assert [e["status"] for e in saved["entries"]] == [STATUS, "active"]
+
+
 def test_audit_never_replaces_a_document(tmp_path: Path) -> None:
     source = contract(tmp_path / "contract.docx")
     before = source.read_bytes()
@@ -897,3 +950,71 @@ def test_folder_that_cannot_be_opened_is_reported(tmp_path: Path) -> None:
         assert main(["scan", str(tmp_path)]) == 2
     finally:
         closed.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    "style",
+    [
+        "font-size:12pt;font:0/0 a",
+        "font:0/0 a!important;font-size:12pt",
+        "font-size:0;font:12px",
+        "font-size:1e-5pt",
+        "font-size:calc(1px - 1px)",
+        "font-size:clamp(0px, 0px, 9px)",
+        "color:rgba(0,0,0,.12)",
+        "color:rgb(255 255 255 / 90%)",
+        "color:lab(100% 0 0)",
+        "color:hwb(0 100% 0)",
+        "background:#000;color:#fff;background:none",
+        "background:#000 bogus;color:#fff",
+        "color:#fff;color:hsv(0,100%,0%)",
+        "a:(;b);display:none",
+        "d\\69splay:n\\6fne",
+        "overflow:hidden/**/ clip;height:1e-9px",
+        "opacity:calc(0)",
+    ],
+)
+def test_styles_that_hide_text(style: str) -> None:
+    assert strip_html(f'<p style="{style}">{SECRET}</p>')[1]
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        '<p style="color:windowtext;font-size:11.0pt;font-family:&quot;Calibri&quot;,sans-serif">{}</p>',
+        '<p style="font:700 12px/1.4 Arial;color:#333!important">{}</p>',
+        '<table bgcolor="003366"><tr><td style="color:#fff">{}</td></tr></table>',
+        '<div style="background:#036"><p style="color:rgba(255,255,255,.87)">{}</p></div>',
+        '<p style="font-size:clamp(1rem, 2vw, 3rem);background:url(a.png) no-repeat">{}</p>',
+        '<p style="font-size:14;margin:0 auto;mso-line-height-rule:exactly">{}</p>',
+        '<div style="opacity:.9"><p style="opacity:.8;color:black">{}</p></div>',
+        '<p style="font-size:var(--small);color:var(--subtle, #54595d)">{}</p>',
+        '<p style="dis/**/play:none">{}</p>',
+    ],
+)
+def test_styles_that_show_text(page: str) -> None:
+    assert strip_html(page.format(VISIBLE))[1] == []
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        '<p bgcolor="#000000" style="color:#fff">{}</p>',
+        '<body text="white"><p>{}</p></body>',
+        '<div style="opacity:.3"><p style="opacity:.3;color:#000">{}</p></div>',
+        '<div style="--pale:#fff"><p style="color:var(--pale)">{}</p></div>',
+        '<p style="color:var(--none, var(--no, white))">{}</p>',
+    ],
+)
+def test_attributes_and_nesting_that_hide_text(page: str) -> None:
+    assert strip_html(page.format(SECRET))[1]
+
+
+def test_merged_cells_are_counted_over_all_sheets(tmp_path: Path) -> None:
+    book = openpyxl.Workbook()
+    for _ in range(3):
+        book.create_sheet().merge_cells("A1:B2")
+    book.save(tmp_path / "a.xlsx")
+    replace_inside(tmp_path / "a.xlsx", b'ref="A1:B2"', b'ref="A1:CV20000"')
+    with pytest.raises(NotChecked, match="too large"):
+        read(tmp_path / "a.xlsx")
