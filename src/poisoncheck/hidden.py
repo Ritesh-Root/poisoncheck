@@ -17,7 +17,7 @@ import zipfile
 from collections import defaultdict
 from collections.abc import Callable, Iterator
 from colorsys import hls_to_rgb, rgb_to_hls
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -1061,6 +1061,7 @@ class _Look:
     behind: frozenset[Color | None] = frozenset({WHITE})
     size: float | None = 12.0  # the smallest the text may be, None when unknown
     variables: frozenset[str] = frozenset()  # CSS variables set in a style attribute so far
+    root: float | None = 12.0  # the size of the whole page, which rem goes by
 
 
 # What the names mean in a light window. Outlook writes "windowtext" in most of its emails.
@@ -1072,7 +1073,6 @@ _FONT_SIZES = {"xx-small": 7, "x-small": 7.5, "small": 10, "medium": 12, "large"
 _FONT_SIZES |= {"x-large": 18, "xx-large": 24, "xxx-large": 36}
 # Points in one unit. A share of the window or of the parent has no fixed size, so 6 stands in.
 _CSS_UNITS = {"px": 0.75, "pt": 1, "pc": 12, "in": 72, "cm": 28.35, "mm": 2.835, "q": 0.709}
-_CSS_UNITS |= {"em": 12, "rem": 12, "ex": 6, "ch": 6}
 _CSS_UNITS |= dict.fromkeys(("vw", "vh", "vmin", "vmax"), 6)
 _ALPHA_SEEN = 0.1
 _SMALLER = 1 / 1.2  # what "smaller" and <small> do in a browser
@@ -1097,11 +1097,12 @@ def _css_color(value: Any) -> tuple[Color, float] | None:
 
 def _old_color(value: str) -> Color | None:
     """An attribute such as bgcolor. The HTML standard makes a colour out of almost any text."""
-    value = value.strip().lower()
+    value = value.strip(" \t\n\f\r").lower()
     if not value or value == "transparent":
         return None
-    if re.fullmatch(r"[a-z]+|#[0-9a-f]{3}", value) and (found := _css_color(value)):
-        return found[0]
+    if re.fullmatch(r"[a-z]+|#[0-9a-f]{3}", value) and value not in _SYSTEM_COLORS:
+        if found := _css_color(value):
+            return found[0]
     digits = re.sub(r"[^0-9a-f]", "0", re.sub(r"[^\0-\uffff]", "00", value)[:128].removeprefix("#"))
     digits += "0" * (-len(digits) % 3 if digits else 3)
     size = len(digits) // 3
@@ -1136,15 +1137,18 @@ class _Rule:
         return _length(self.tokens[0]) if len(self.tokens) == 1 else None
 
 
-def _length(token: Any, parent: float = 12.0) -> float | None:
-    """A CSS length in points."""
+def _length(token: Any, parent: float | None = 12.0, root: float | None = 12.0) -> float | None:
+    """A CSS length in points, or None when it is not one or rests on a size that is unknown."""
     if token.type == "percentage":
         return float(token.value) * 0.06
     if token.type == "number":
         return 0.0 if token.value == 0 else None
     if token.type != "dimension":
         return None
-    unit = parent if token.lower_unit == "em" else _CSS_UNITS.get(token.lower_unit)
+    unit = _CSS_UNITS.get(token.lower_unit)
+    if token.lower_unit in ("em", "ex", "ch", "rem"):
+        base = root if token.lower_unit == "rem" else parent
+        unit = None if base is None else base * (0.5 if token.lower_unit in ("ex", "ch") else 1)
     return float(token.value) * unit if unit is not None else None
 
 
@@ -1194,31 +1198,56 @@ def _rules(style: str, known: frozenset[str]) -> tuple[list[_Rule], frozenset[st
     return rules, known
 
 
+def _amounts(tokens: list[Any]) -> Iterator[float]:
+    """Every number inside a calculation, lengths in points."""
+    for token in tokens:
+        if token.type in ("function", "() block"):
+            yield from _amounts(getattr(token, "arguments", None) or token.content)
+        elif token.type == "number":
+            yield abs(token.value)
+        elif token.type == "dimension":
+            yield abs(_length(token) or token.value)
+
+
+# How far these have to move the text before it has left the page: 100 or 1,000 pixels.
+_MOVES = dict.fromkeys(("text-indent", "left", "top", "right", "bottom"), 75)
+_MOVES |= {"margin-left": 750, "margin-top": 750}
+_CANNOT_TELL = "a style that could not be checked"
+
+
 def _css_hides(rules: list[_Rule]) -> str | None:
-    """A browser skips values it does not know, so any value that hides counts."""
+    """A browser skips values it does not know, so any value that hides counts.
+
+    A variable that is left at this point was set in the page itself, so it is reported.
+    """
     words = defaultdict[str, set[str]](set)
     for rule in rules:
-        words[rule.name] |= set(rule.text.split())
-    for name in ("display", "visibility", "text-indent", "clip", "clip-path"):
-        if any("var(" in word for word in words[name]):
-            return "a style that could not be checked"
+        words[rule.name] |= set(rule.text.split()) | ({"var("} if "var(" in rule.text else set())
     if "none" in words["display"]:
         return "display:none"
     if {"hidden", "collapse"} & words["visibility"]:
         return "visibility:hidden"
-    placed = bool({"absolute", "fixed"} & words["position"])
-    cut = bool({"hidden", "clip"} & (words["overflow"] | words["overflow-x"] | words["overflow-y"]))
+    if any("var(" in words[n] for n in ("display", "visibility", "clip", "clip-path", "transform")):
+        return _CANNOT_TELL
+    placed = bool({"absolute", "fixed", "var("} & words["position"])
+    overflow = words["overflow"] | words["overflow-x"] | words["overflow-y"]
+    cut = bool({"hidden", "clip", "var("} & overflow)
     for rule in rules:
         length = rule.length
-        if length is not None:
-            edge = rule.name in ("left", "top", "right", "bottom") and placed
-            if (edge or rule.name == "text-indent") and length <= -75:  # 100 px
+        limit = _MOVES.get(rule.name)
+        if limit and (placed or rule.name not in ("left", "top", "right", "bottom")):
+            if length is not None and length <= -limit:
                 return "off-screen"
-            if rule.name in ("margin-left", "margin-top") and length <= -750:
-                return "off-screen"
-            box = rule.name in ("height", "max-height", "width", "max-width")
-            if box and cut and length <= 0.75:
+            calculated = any(token.type == "function" for token in rule.tokens)
+            if "var(" in rule.text or (
+                calculated and max(_amounts(rule.tokens), default=0) >= limit
+            ):
+                return _CANNOT_TELL
+        if cut and rule.name in ("height", "max-height", "width", "max-width"):
+            if length is not None and length <= 0.75:
                 return "box with no size"
+            if "var(" in rule.text:
+                return _CANNOT_TELL
         if rule.name in ("clip-path", "clip", "transform") and re.search(
             r"inset\(\s*(?:[5-9]\d|100)%|circle\(\s*0|rect\(\s*[01](?:px)?[\s,]"
             r"|scale[xy3d]*\(\s*0[\s,.0]*\)",
@@ -1248,8 +1277,9 @@ def _css_behind(
     )
 
 
-def _css_size(rule: _Rule, parent: float | None, now: float | None) -> float | None:
+def _css_size(rule: _Rule, look: _Look, now: float | None) -> float | None:
     """The smallest size the text may have after one more rule."""
+    parent = look.size
     if rule.text in _PARENT:
         return parent
     if rule.name == "font-size" and len(rule.tokens) == 1:
@@ -1265,21 +1295,27 @@ def _css_size(rule: _Rule, parent: float | None, now: float | None) -> float | N
             return min(token.value * 0.75, now)
         if token.type == "function" and token.lower_name in ("min", "max", "clamp"):
             parts = [t for t in token.arguments if t.type not in ("whitespace", "comment")]
-            sizes = [_length(t, parent or 12) for t in parts if t != ","]
+            sizes = [_length(t, parent, look.root) for t in parts if t != ","]
             smallest = min((s for s in sizes if s is not None), default=0.0)
             return smallest if None not in sizes and smallest > TINY_PT else None
-        return _length(token, parent or 12)
+        return _length(token, parent, look.root)
     if rule.name == "font-size":
         return now  # no browser accepts more than one value
     # font: the size is the first length. The rule may be invalid, so the old size stays possible.
     for token in rule.tokens:
-        size = _length(token, parent or 12)
-        if token.type == "percentage":
-            size = (parent or 12) * token.value / 100
-        if size is not None:
-            return None if now is None else min(size, now)
         if token.type == "function":
             return None
+        if token.type == "ident" and token.lower_value in ("smaller", "larger", *_FONT_SIZES):
+            word = _Rule("font-size", [token], token.lower_value)
+            size = _css_size(word, look, now)
+            return None if now is None or size is None else min(size, now)
+        if token.type in ("dimension", "percentage") or (
+            token.type == "number" and not token.value
+        ):
+            size = _length(token, parent, look.root)
+            if token.type == "percentage":
+                size = None if parent is None else parent * token.value / 100
+            return None if now is None or size is None else min(size, now)
     return now
 
 
@@ -1306,6 +1342,7 @@ def _html_look(element: Any, look: _Look) -> _Look:
         color = _old_color(written)
     if element.tag in ("small", "sub", "sup") and size is not None:
         size *= _SMALLER
+        look = replace(look, size=size)  # "revert" goes back to this size
     fade = 1.0
     for rule in rules:
         if rule.name == "color":
@@ -1317,7 +1354,7 @@ def _html_look(element: Any, look: _Look) -> _Look:
         elif rule.name in ("background", "background-color", "background-image"):
             behind = _css_behind(rule, look, behind)
         elif rule.name in ("font", "font-size"):
-            size = _css_size(rule, look.size, size)
+            size = _css_size(rule, look, size)
         elif rule.name == "opacity" and rule.text not in _PARENT | {"initial"}:
             if rule.number is None:
                 return _Look("an opacity that could not be checked")
@@ -1327,7 +1364,8 @@ def _html_look(element: Any, look: _Look) -> _Look:
     fade *= look.fade
     if alpha * fade <= _ALPHA_SEEN:
         return _Look("zero opacity" if fade <= _ALPHA_SEEN else "transparent text")
-    return _Look(None, color, alpha, fade, behind, size, variables)
+    root = size if element.tag == "html" else look.root
+    return _Look(None, color, alpha, fade, behind, size, variables, root)
 
 
 def _look_reason(look: _Look) -> str | None:

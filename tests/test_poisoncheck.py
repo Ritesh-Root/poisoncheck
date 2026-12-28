@@ -991,6 +991,7 @@ def test_styles_that_hide_text(style: str) -> None:
         '<p style="font-size:var(--small);color:var(--subtle, #54595d)">{}</p>',
         '<p style="dis/**/play:none">{}</p>',
         '<p style="--w:50%;width:var(--w)"><small>{}</small></p>',
+        '<p style="position:absolute;left:calc(50% - 20px);margin-left:calc(1rem + 2px)">{}</p>',
         '<table bgcolor="#036"><tr><td><font color="FFFFFF">{}</font></td></tr></table>',
     ],
 )
@@ -1007,6 +1008,17 @@ def test_styles_that_show_text(page: str) -> None:
         '<div style="--pale:#fff"><p style="color:var(--pale)">{}</p></div>',
         '<p style="color:var(--none, var(--no, white))">{}</p>',
         '<p style="--h:none;display:var(--h)">{}</p>',
+        '<p style="--h:scale(0);transform:var(--h)">{}</p>',
+        '<p style="--h:-9999px;margin-left:var(--h)">{}</p>',
+        '<p style="--h:absolute;position:var(--h);left:-9999px">{}</p>',
+        '<p style="--h:0;overflow:hidden;height:var(--h)">{}</p>',
+        '<p style="position:absolute;left:calc(1px * (-9999))">{}</p>',
+        '<span style="font:smaller a">' * 12 + "{}" + "</span>" * 12,
+        "<small style='font-size:revert'>" * 12 + "{}" + "</small>" * 12,
+        '<div style="font-size:0"><p style="font-size:1em">{}</p></div>',
+        '<div style="font-size:0"><p style="font-size:2ex">{}</p></div>',
+        '<div style="font-size:0"><p style="font-size:12pt;font:100% a">{}</p></div>',
+        '<html style="font-size:0"><body><p style="font-size:1rem">{}</p></body></html>',
         '<table bgcolor="000"><tr><td style="color:#111">{}</td></tr></table>',
         "<p>" + "<small>" * 12 + "{}" + "</small>" * 12 + "</p>",
         '<span style="font-size:smaller">' * 12 + "{}" + "</span>" * 12,
@@ -1018,6 +1030,7 @@ def test_attributes_and_nesting_that_hide_text(page: str) -> None:
 
 def test_old_colour_attributes_follow_the_html_standard() -> None:
     known = {"#036": (0, 51, 102), "003366": (0, 51, 102), "000": (0, 0, 0), "fff": (15, 15, 15)}
+    known |= {"window": (0, 13, 0), "\u00a0white": (0, 0, 14)}  # read as 000d00 and 00000e
     known |= {"White": (255, 255, 255), "chucknorris": (192, 0, 0), "zzz": (0, 0, 0)}
     assert {value: hidden._old_color(value) for value in known} == known
     assert hidden._old_color(" ") is None
