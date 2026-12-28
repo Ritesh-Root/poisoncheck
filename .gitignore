@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+dist/
+.env*
+.DS_Store
+# build-process files stay on this machine
+CLAUDE.md
+AGENTS.md
+.claude/
+.mcp.json
+drafts/
