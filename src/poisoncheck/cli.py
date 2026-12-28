@@ -126,6 +126,8 @@ def _run(argv: list[str] | None) -> int:
         output = args.output or args.board.with_suffix(".audited.json")
         if output.resolve() == args.board.resolve():
             parser.error("the output would overwrite the original board")
+        if output.is_symlink():
+            parser.error(f"{output} is a link, so writing to it would change another file")
         if output.exists() and not output.name.endswith(".audited.json"):
             parser.error(f"{output} already exists, choose a new name for the output")
         if not output.parent.is_dir():

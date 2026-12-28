@@ -65,7 +65,7 @@ class _Builder:
     def __init__(self) -> None:
         self.visible: list[str] = []
         self.full: list[str] = []
-        self.hidden: list[Hidden] = []
+        self.hidden: list[tuple[list[str], str, str]] = []
         self._joinable = False
 
     def add(self, text: str, where: str = "", reason: str | None = None) -> None:
@@ -77,10 +77,10 @@ class _Builder:
         if not text.strip():
             return
         last = self.hidden[-1] if self.hidden else None
-        if self._joinable and last and (last.where, last.reason) == (where, reason):
-            self.hidden[-1] = Hidden(last.text + text, where, reason)
+        if self._joinable and last and last[1:] == (where, reason):
+            last[0].append(text)
         else:
-            self.hidden.append(Hidden(text, where, reason))
+            self.hidden.append(([text], where, reason))
         self._joinable = True
 
     def end(self, separator: str = "\n") -> None:
@@ -89,7 +89,7 @@ class _Builder:
         self._joinable = False
 
     def done(self) -> Reading:
-        spans = [Hidden(" ".join(h.text.split()), h.where, h.reason) for h in self.hidden]
+        spans = [Hidden(" ".join("".join(t).split()), where, why) for t, where, why in self.hidden]
         return Reading("".join(self.visible), "".join(self.full), spans)
 
 
@@ -626,14 +626,18 @@ def _cell_reason(cell: Any, colors: _ExcelColors, conditionals: list[_Conditiona
     return None
 
 
-def _open_book(path: Path) -> Any:
-    """Opens a workbook, but refuses cell ranges so large that they would fill the memory."""
+def _open_book(path: Path) -> tuple[Any, dict[tuple[str, int, int], Any]]:
+    """Opens a workbook, but refuses cell ranges so large that they would fill the memory.
+
+    Also returns the values that a merged cell covers, which the library drops.
+    """
     import openpyxl
     from openpyxl.worksheet._reader import WorksheetReader
     from openpyxl.worksheet.cell_range import CellRange
 
     usual = WorksheetReader.bind_cells
     total = 0  # over all sheets
+    covered = {}
 
     def counted(reader: Any) -> None:
         usual(reader)
@@ -645,10 +649,15 @@ def _open_book(path: Path) -> Any:
         total += sum(size["rows"] * size["columns"] for size in (CellRange(r).size for r in refs))
         if total > MAX_CELLS:
             raise NotChecked("merged or linked cells cover too large an area")
+        cells = reader.ws._cells
+        for merge in merged.mergeCell if merged else []:
+            for row, column in [*CellRange(merge.ref).cells][1:]:
+                if (row, column) in cells and cells[row, column].value is not None:
+                    covered[reader.ws.title, row, column] = cells[row, column].value
 
     WorksheetReader.bind_cells = counted
     try:
-        return openpyxl.load_workbook(path, data_only=True)
+        return openpyxl.load_workbook(path, data_only=True), covered
     finally:
         WorksheetReader.bind_cells = usual
 
@@ -656,7 +665,7 @@ def _open_book(path: Path) -> Any:
 def _read_xlsx(path: Path) -> Reading:
     from openpyxl.utils import get_column_letter
 
-    book = _open_book(path)
+    book, covered = _open_book(path)
     colors = _ExcelColors(book)
     out = _Builder()
     for sheet in book.worksheets:
@@ -682,16 +691,19 @@ def _read_xlsx(path: Path) -> Reading:
             height = usual.defaultRowHeight if row_size.height is None else row_size.height
             row_hidden = row_size.hidden or (height is not None and height <= TINY_PT)
             for cell in row:
-                if cell.value is None:
+                under = covered.get((sheet.title, cell.row, cell.column))
+                value = cell.value if under is None else under
+                if value is None:
                     continue
                 reason = (
                     sheet_reason
+                    or (None if under is None else "covered by a merged cell")
                     or ("hidden row" if row_hidden else None)
                     or ("hidden column" if cell.column in hidden_columns else None)
                     or _cell_reason(cell, colors, conditionals)
                 )
                 where = f"{sheet.title}!{get_column_letter(cell.column)}{cell.row}"
-                out.add(str(cell.value), where, reason)
+                out.add(str(value), where, reason)
                 out.end("\t")
             out.end()
     return out.done()
@@ -1133,6 +1145,10 @@ class _Rule:
         return float(token.value) / (100 if token.type == "percentage" else 1)
 
 
+def _finite(value: float) -> float:
+    return max(-1e6, min(1e6, value))  # like a browser, which also cuts off 1e999
+
+
 def _length(
     token: Any,
     parent: float | None = 12.0,
@@ -1143,7 +1159,7 @@ def _length(
     if token.type in ("dimension", "percentage") and token.value == 0:
         return 0.0
     if token.type == "percentage":
-        return None if whole is None else whole * token.value / 100
+        return None if whole is None else whole * _finite(token.value) / 100
     if token.type == "number":
         return 0.0 if token.value == 0 else None
     if token.type != "dimension":
@@ -1152,7 +1168,7 @@ def _length(
     if token.lower_unit in ("em", "ex", "ch", "rem"):
         base = root if token.lower_unit == "rem" else parent
         unit = None if base is None else base * (0.5 if token.lower_unit in ("ex", "ch") else 1)
-    return float(token.value) * unit if unit is not None else None
+    return _finite(token.value) * unit if unit is not None else None
 
 
 def _without_variables(tokens: list[Any], known: frozenset[str]) -> list[Any] | None:
@@ -1389,6 +1405,8 @@ def _html(markup: str, where: str, *, blank: bool = False) -> tuple[Any, Reading
     # Parsed from bytes because lxml refuses text that carries its own encoding declaration.
     parser = lxml.html.HTMLParser(encoding="utf-8", huge_tree=False, no_network=True)
     tree = lxml.html.document_fromstring(markup.encode("utf-8", "replace"), parser=parser)
+    if any(entry.level_name == "FATAL" for entry in parser.error_log):
+        raise NotChecked("the page is nested too deeply or broken, so part of it was not read")
     out = _Builder()
 
     def add(text: str, reason: str | None) -> str:
@@ -1427,7 +1445,8 @@ def _html(markup: str, where: str, *, blank: bool = False) -> tuple[Any, Reading
         elif element.tag in ("td", "th"):
             out.end("\t")
 
-    walk(tree, _Look())
+    for part in [*reversed([*tree.itersiblings(preceding=True)]), tree, *tree.itersiblings()]:
+        walk(part, _Look())
     return tree, out.done()
 
 
@@ -1530,7 +1549,7 @@ def read(path: Path) -> Reading:
     """Reads one file in its own process, so a hostile file can only fail itself."""
     # shortcut: time is capped but memory is not, add a memory limit before running as a service
     environment = {k: v for k, v in os.environ.items() if k != "CMAP_PATH"}
-    command = [sys.executable, "-I", "-m", "poisoncheck.hidden", str(Path(path).resolve())]
+    command = [sys.executable, "-I", "-m", "poisoncheck.hidden", str(Path(path).absolute())]
     try:
         result = subprocess.run(  # noqa: S603
             command, capture_output=True, timeout=READ_TIMEOUT_S, env=environment, check=False
@@ -1565,8 +1584,8 @@ def guard(path: Path, text: str) -> tuple[str, list[Hidden]]:
             note = f"(text of {path.name} withheld: it could not be checked for hidden text)"
             return note, [Hidden("", "whole file", f"not checked: {error}")]
     if not reading.hidden:
-        # Irys passes an email's raw HTML on, and attributes can carry text too.
-        return (reading.visible if suffix == ".eml" else text), []
+        # Irys passes raw HTML on, and attributes can carry text too.
+        return (reading.visible if suffix in (".eml", ".html", ".htm") else text), []
     note = (
         f"[{len(reading.hidden)} passage(s) in {path.name} that a reader cannot see "
         "were withheld for human review]"

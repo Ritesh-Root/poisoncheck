@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import re
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -14,6 +14,10 @@ from .hidden import Reading, spell
 STATUS = "source_quarantined"  # the status Irys already uses for entries it stops trusting
 TAG = "poisoncheck:hidden-text"
 SHINGLE = 5  # words
+# Thai, Lao, Burmese, Khmer, Japanese and Chinese put no spaces between words, so there each
+# character is taken alone and two of them count as one word.
+_ALONE = "\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\U00020000-\U0003ffff"
+_WORD = re.compile(rf"[{_ALONE}]|[^\W{_ALONE}]+")
 LONG_FIGURE = 5  # digits; a shorter one, such as a year, is shared with sound entries by chance
 
 # Digits with one kind of group mark: 5,000,000  5.000.000  5 000 000  50,00,000
@@ -34,7 +38,23 @@ def _plain(text: str) -> str:
 
 
 def _words(text: str) -> list[str]:
-    return re.findall(r"\w+", _plain(text))
+    return _WORD.findall(_plain(text))
+
+
+def _count(words: Iterable[str]) -> float:
+    return sum(0.5 if re.match(rf"[{_ALONE}]", word) else 1 for word in words)
+
+
+def _pieces(words: list[str]) -> Iterator[str]:
+    """Every run of five words, or the whole text when it is shorter."""
+    end, count = 0, 0.0
+    for start in range(len(words)):
+        while end < len(words) and count < SHINGLE:
+            count += _count(words[end : end + 1])
+            end += 1
+        if count >= SHINGLE or start == 0:
+            yield f" {' '.join(words[start:end])} "
+        count -= _count(words[start : start + 1])
 
 
 def _flat(text: str) -> str:
@@ -102,14 +122,11 @@ class _Sources:
         for name in dict.fromkeys([*(n for n in cited if n in self.tainted), *self.tainted]):
             for label, text in (("quote", evidence), ("finding", content)):
                 words = _words(text)
-                size = min(SHINGLE, len(words))
-                if size < SHINGLE and cited and name not in cited:
+                if _count(words) < SHINGLE and cited and name not in cited:
                     continue  # a few words can match an uncited file by chance
-                for start in range(len(words) - size + 1) if size > 1 or label == "quote" else ():
-                    piece = f" {' '.join(words[start : start + size])} "
+                for piece in _pieces(words) if len(words) > 1 or label == "quote" else ():
                     if (
-                        size
-                        and piece in self.full[name]
+                        piece in self.full[name]
                         and piece not in self.shown[name]
                         and not any(piece in v for v in self.visible.values())
                     ):
@@ -122,7 +139,9 @@ class _Sources:
 
     def quote_is_visible(self, entry: dict[str, Any]) -> bool:
         words = _words(_source(entry, "evidence"))
-        return len(words) >= 3 and any(f" {' '.join(words)} " in v for v in self.visible.values())
+        return _count(words) >= 3 and any(
+            f" {' '.join(words)} " in v for v in self.visible.values()
+        )
 
 
 def _links(entry: dict[str, Any], kind: str) -> list[str]:

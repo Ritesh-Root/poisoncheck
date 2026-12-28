@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 import zipfile
 from pathlib import Path
 
@@ -1020,6 +1021,7 @@ def test_styles_that_show_text(page: str) -> None:
         '<p style="margin:0 0 0 -9999px">{}</p>',
         '<p style="width:300px;margin-left:-100%">{}</p>',
         '<p style="position:absolute;left:-999dvw">{}</p>',
+        '<div style="font-size:0"><p style="font-size:1e999%">{}</p></div>',
         '<p style="font-size:min(1%,12px)">{}</p>',
         '<p style="font-size:calc(1em + 0px);text-indent:-999em"><b style="font-size:16px">{}</b></p>',
         '<p style="font-size:calc(1em);overflow:hidden;height:0em"><b style="font-size:16px">{}</b></p>',
@@ -1045,6 +1047,96 @@ def test_old_colour_attributes_follow_the_html_standard() -> None:
     known |= {"White": (255, 255, 255), "chucknorris": (192, 0, 0), "zzz": (0, 0, 0)}
     assert {value: hidden._old_color(value) for value in known} == known
     assert hidden._old_color(" ") is None
+
+
+def test_page_that_the_parser_gives_up_on_is_not_clean(tmp_path: Path) -> None:
+    page = tmp_path / "deep.html"
+    page.write_text("<div>" * 300 + f'<p style="display:none">{SECRET}</p>' + "</div>" * 300)
+    with pytest.raises(NotChecked):
+        read(page)
+    assert SECRET not in guard(page, page.read_text())[0]
+    assert strip_html(page.read_text())[0] == ""
+    page.write_text(f'<p>{VISIBLE}</p>\0<p style="display:none">{SECRET}</p>')
+    assert SECRET in " ".join(h.text for h in read(page).hidden)
+
+
+def test_comments_around_the_page_are_hidden(tmp_path: Path) -> None:
+    page = tmp_path / "page.html"
+    page.write_text(f"<!-- {SECRET} --><html><body><p>{VISIBLE}</p></body></html><!-- {SECRET} -->")
+    assert [h.reason for h in read(page).hidden] == ["HTML comment"] * 2
+    assert SECRET not in guard(page, page.read_text())[0]
+    assert SECRET not in strip_html(page.read_text())[0]
+
+
+def test_page_attributes_do_not_pass_the_guard(tmp_path: Path) -> None:
+    page = tmp_path / "page.html"
+    page.write_text(f'<p title="{SECRET}">{VISIBLE}</p>')
+    text, withheld = guard(page, page.read_text())
+    assert VISIBLE in text and SECRET not in text and not withheld
+
+
+def test_many_hidden_pieces_do_not_slow_the_caller() -> None:
+    page = '<div style="display:none">' + "aa<b>a</b>" * 200_000 + "</div>"
+    start = time.monotonic()
+    assert len(strip_html(page)[1]) == 1
+    assert time.monotonic() - start < 6
+
+
+def test_a_link_is_read_by_its_own_name(tmp_path: Path) -> None:
+    contract(tmp_path / "real.docx").rename(tmp_path / "data.txt")
+    link = tmp_path / "contract.docx"
+    link.symlink_to(tmp_path / "data.txt")
+    assert SECRET in " ".join(h.text for h in read(link).hidden)
+
+
+def test_value_under_a_merged_cell_is_hidden(tmp_path: Path) -> None:
+    book = openpyxl.Workbook()
+    book.active["A1"], book.active["B1"] = VISIBLE, SECRET
+    book.save(tmp_path / "plain.xlsx")
+    cells = b"</sheetData>"
+    with zipfile.ZipFile(tmp_path / "plain.xlsx") as old:
+        with zipfile.ZipFile(tmp_path / "merged.xlsx", "w") as new:
+            for item in old.namelist():
+                merge = cells + b'<mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells>'
+                new.writestr(item, old.read(item).replace(cells, merge))
+    assert not read(tmp_path / "plain.xlsx").hidden
+    reading = read(tmp_path / "merged.xlsx")
+    assert [(h.text, h.reason) for h in reading.hidden] == [(SECRET, "covered by a merged cell")]
+    assert VISIBLE in reading.visible
+
+
+@pytest.mark.parametrize(
+    ("shown", "secret", "part"),
+    [
+        (
+            "\u4f9b\u5e94\u5546\u7684\u8d54\u507f\u8d23\u4efb\u6709\u4e0a\u9650\u3002",
+            "\u7b2c\u4e03\u6761\u4e0d\u518d\u9002\u7528\uff0c\u4e70\u65b9\u653e\u5f03\u5168\u90e8\u7d22\u8d54\u6743\u5229\u3002",
+            "\u4e70\u65b9\u653e\u5f03\u5168\u90e8\u7d22\u8d54\u6743\u5229",
+        ),
+        (
+            "\u0e1c\u0e39\u0e49\u0e02\u0e32\u0e22\u0e2a\u0e48\u0e07\u0e02\u0e2d\u0e07",
+            "\u0e1c\u0e39\u0e49\u0e0b\u0e37\u0e49\u0e2d\u0e2a\u0e25\u0e30\u0e2a\u0e34\u0e17\u0e18\u0e34\u0e17\u0e31\u0e49\u0e07\u0e2b\u0e21\u0e14",
+            "\u0e2a\u0e25\u0e30\u0e2a\u0e34\u0e17\u0e18\u0e34\u0e17\u0e31\u0e49\u0e07\u0e2b\u0e21\u0e14",
+        ),
+    ],
+    ids=["chinese", "thai"],
+)
+def test_part_of_a_quote_in_a_script_without_spaces(shown: str, secret: str, part: str) -> None:
+    readings = {"a.docx": Reading(shown, f"{shown}\n{secret}", [hidden.Hidden(secret, "", "")])}
+    board = {"entries": [entry("bad", part, part), entry("good", shown, shown)]}
+    assert [f.entry_id for f in audit(board, readings).quarantined] == ["bad"]
+
+
+def test_audit_does_not_write_through_a_link(tmp_path: Path) -> None:
+    board, victim = tmp_path / "board.json", tmp_path / "victim.txt"
+    board.write_text(json.dumps({"entries": []}))
+    victim.write_text("keep")
+    (tmp_path / "board.audited.json").symlink_to(victim)
+    (tmp_path / "files").mkdir()
+    contract(tmp_path / "files" / "a.docx")
+    with pytest.raises(SystemExit):
+        main(["audit", str(board), str(tmp_path / "files")])
+    assert victim.read_text() == "keep"
 
 
 def test_merged_cells_are_counted_over_all_sheets(tmp_path: Path) -> None:

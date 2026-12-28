@@ -1,5 +1,5 @@
 diff --git a/src/ingestion/__init__.py b/src/ingestion/__init__.py
-index 6f7c3b9..4074345 100644
+index 6f7c3b9..a8c1ff6 100644
 --- a/src/ingestion/__init__.py
 +++ b/src/ingestion/__init__.py
 @@ -2,6 +2,8 @@ from __future__ import annotations
@@ -11,7 +11,7 @@ index 6f7c3b9..4074345 100644
  from pathlib import Path
  
  from ..swarm.models import Document
-@@ -28,6 +30,26 @@ _READERS = {
+@@ -28,6 +30,29 @@ _READERS = {
  
  LAZY_THRESHOLD = 50
  
@@ -19,7 +19,10 @@ index 6f7c3b9..4074345 100644
 +
 +
 +def hidden_text_guard_enabled() -> bool:
-+    return os.getenv("SWARM_HIDDEN_TEXT_GUARD", "0") == "1"
++    value = os.getenv("SWARM_HIDDEN_TEXT_GUARD", "0")
++    if value not in ("0", "1"):
++        raise ValueError(f"SWARM_HIDDEN_TEXT_GUARD must be 0 or 1, not {value!r}")
++    return value == "1"
 +
 +
 +def _read(path: Path) -> tuple[str, dict]:
@@ -38,7 +41,7 @@ index 6f7c3b9..4074345 100644
  
  def ingest_file(path: Path) -> Document:
      suffix = path.suffix.lower()
-@@ -35,8 +57,7 @@ def ingest_file(path: Path) -> Document:
+@@ -35,8 +60,7 @@ def ingest_file(path: Path) -> Document:
      size_bytes = path.stat().st_size
      doc_id = f"doc_{hashlib.md5(name.encode()).hexdigest()[:8]}"
  
@@ -48,7 +51,7 @@ index 6f7c3b9..4074345 100644
  
      return Document(
          id=doc_id,
-@@ -53,10 +74,9 @@ def _make_lazy_doc(path: Path) -> Document:
+@@ -53,10 +77,9 @@ def _make_lazy_doc(path: Path) -> Document:
      name = path.name
      size_bytes = path.stat().st_size
      doc_id = f"doc_{hashlib.md5(name.encode()).hexdigest()[:8]}"
@@ -61,14 +64,16 @@ index 6f7c3b9..4074345 100644
      return Document(
          id=doc_id,
 diff --git a/src/swarm/web_search.py b/src/swarm/web_search.py
-index e983f57..7585662 100644
+index e983f57..9af02da 100644
 --- a/src/swarm/web_search.py
 +++ b/src/swarm/web_search.py
-@@ -57,6 +57,13 @@ def fetch_page_text(url: str, max_chars: int = MAX_PAGE_CHARS) -> str:
+@@ -57,6 +57,15 @@ def fetch_page_text(url: str, max_chars: int = MAX_PAGE_CHARS) -> str:
              resp.raise_for_status()
              html = resp.text
  
-+        if os.getenv("SWARM_HIDDEN_TEXT_GUARD", "0") == "1":
++        from ..ingestion import hidden_text_guard_enabled
++
++        if hidden_text_guard_enabled():
 +            from poisoncheck import strip_html
 +
 +            html, hidden = strip_html(html)
