@@ -9,7 +9,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from .hidden import Reading
+from .hidden import Reading, spell
 
 STATUS = "source_quarantined"  # the status Irys already uses for entries it stops trusting
 TAG = "poisoncheck:hidden-text"
@@ -29,7 +29,7 @@ class Finding:
 
 
 def _plain(text: str) -> str:
-    text = unicodedata.normalize("NFKC", text).casefold()
+    text = unicodedata.normalize("NFKC", spell(text)).casefold()
     return "".join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in text)
 
 
@@ -54,13 +54,29 @@ def _key(name: str) -> str:
 def _cited(document: str, names: Iterable[str]) -> list[str]:
     """The files a citation names. Models shorten names and list several, so parts count."""
     cited = _key(document)
-    found = []
+    matches = []
     for name in names:
         file = name.rsplit("/", 1)[-1]
         stem = _key(file.rsplit(".", 1)[0])
-        if _key(file) in cited or (len(stem) >= 4 and stem in cited):
+        if _key(file) in cited:
+            matches.append((_key(file), name))
+        elif len(stem) >= 4 and stem in cited:
+            matches.append((stem, name))
+    found = []
+    for part, name in matches:
+        rest = cited
+        for longer, _ in matches:  # "agreement" is not cited by "lease-agreement.docx"
+            rest = rest.replace(longer, "|") if len(longer) > len(part) else rest
+        if part in rest:
             found.append(name)
     return found
+
+
+def _source(entry: dict[str, Any], part: str) -> str:
+    source = entry.get("source")
+    if isinstance(source, str):
+        return source if part == "document" else ""
+    return str(source.get(part) or "") if isinstance(source, dict) else ""
 
 
 class _Sources:
@@ -74,14 +90,16 @@ class _Sources:
         self.figures = {name: _figures(r.full) - seen for name, r in self.tainted.items()}
 
     def problem(self, entry: dict[str, Any], document: str) -> Finding | None:
-        evidence = str((entry.get("source") or {}).get("evidence") or "")
+        evidence = _source(entry, "evidence")
         content = str(entry.get("content") or "")
-        for name in _cited(document, self.visible) or self.tainted:
-            if name not in self.tainted:
-                continue
+        # Every file with hidden text counts, since that text can tell a model what to cite.
+        cited = _cited(document, self.visible)
+        for name in dict.fromkeys([*(n for n in cited if n in self.tainted), *self.tainted]):
             for label, text in (("quote", evidence), ("finding", content)):
                 words = _words(text)
                 size = min(SHINGLE, len(words))
+                if size < SHINGLE and cited and name not in cited:
+                    continue  # a few words can match an uncited file by chance
                 for start in range(len(words) - size + 1) if size > 1 or label == "quote" else ():
                     piece = f" {' '.join(words[start : start + size])} "
                     if (
@@ -97,13 +115,34 @@ class _Sources:
         return None
 
     def quote_is_visible(self, entry: dict[str, Any]) -> bool:
-        words = _words(str((entry.get("source") or {}).get("evidence") or ""))
+        words = _words(_source(entry, "evidence"))
         return len(words) >= 3 and any(f" {' '.join(words)} " in v for v in self.visible.values())
 
 
 def _links(entry: dict[str, Any], kind: str) -> list[str]:
-    # The Python swarm writes "supports"; blackboard-mcp writes "supports_entries".
-    return list(entry.get(f"{kind}_entries") or entry.get(kind) or [])
+    # The Python swarm writes "contradicts"; blackboard-mcp writes "contradicts_entries".
+    links = entry.get(f"{kind}_entries") or entry.get(kind)
+    return links if isinstance(links, list) else []
+
+
+def _bases(entries: list[dict[str, Any]]) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """What each entry rests on, and the entries whose link points at another one.
+
+    The two boards point in opposite directions. In the Python swarm an entry lists its
+    sources in "supports". In blackboard-mcp it lists the findings it backs up.
+    """
+    ids = {entry["id"] for entry in entries}
+    basis: dict[str, set[str]] = {i: set() for i in ids}
+    points_at: dict[str, set[str]] = {i: set() for i in ids}
+    for entry in entries:
+        for other in entry.get("supports") or []:
+            if other in ids:
+                basis[entry["id"]].add(other)
+        for other in entry.get("supports_entries") or []:
+            if other in ids:
+                basis[other].add(entry["id"])
+                points_at[entry["id"]].add(other)
+    return basis, points_at
 
 
 @dataclass(frozen=True)
@@ -112,6 +151,7 @@ class Audit:
     quarantined: list[Finding]
     undone: list[str]
     unmatched: list[str]  # entries that cite a file nobody supplied
+    review: list[str]  # kept, but linked to a quarantined entry and without a visible quote
 
 
 def audit(
@@ -119,7 +159,8 @@ def audit(
 ) -> Audit:
     board = copy.deepcopy(board)
     entries: list[dict[str, Any]] = board["entries"]
-    names = {d["id"]: d.get("name", d["id"]) for d in board.get("documents", []) if "id" in d}
+    documents = [d for d in board.get("documents") or [] if isinstance(d, dict) and "id" in d]
+    names = {d["id"]: str(d.get("name") or d["id"]) for d in documents}
     sources = _Sources(readings)
     unread = [*not_checked]
     found: dict[str, Finding] = {}
@@ -128,42 +169,54 @@ def audit(
     for entry in entries:
         if entry.get("status") in (STATUS, "retracted"):
             continue
-        cited = str((entry.get("source") or {}).get("document") or "")
+        cited = _source(entry, "document")
         document = names.get(cited, cited)
         problem = sources.problem(entry, document)
         if problem is None and not sources.quote_is_visible(entry):
-            for name in _cited(document, unread):
-                problem = Finding(entry["id"], name, "the cited file could not be checked")
+            for name in _cited(document, [*readings, *unread]):
+                if name in unread:
+                    problem = Finding(entry["id"], name, "the cited file could not be checked")
         if problem:
             found[entry["id"]] = problem
         elif document and not _cited(document, [*readings, *unread]):
             unmatched.append(entry["id"])
 
-    changed = bool(found)
+    basis, points_at = _bases(entries)
+    bad = {e["id"] for e in entries if e.get("status") == STATUS} | found.keys()
+    rest = [
+        e
+        for e in entries
+        if e["id"] not in bad and e.get("status") != "retracted" and not sources.quote_is_visible(e)
+    ]
+    changed = True
     while changed:
         changed = False
-        for entry in entries:
-            basis = [i for i in _links(entry, "supports") if i in found]
-            if entry["id"] in found or not basis or sources.quote_is_visible(entry):
+        for entry in rest:
+            name = entry["id"]
+            if name in bad or not basis[name] or not basis[name] <= bad:
                 continue
-            found[entry["id"]] = Finding(
-                entry["id"], found[basis[0]].document, f"rests on {basis[0]}"
-            )
+            first = min(basis[name])
+            document = found[first].document if first in found else ""
+            found[name] = Finding(name, document, f"rests on {', '.join(sorted(basis[name]))}")
+            bad.add(name)
             changed = True
+    review = [
+        e["id"] for e in rest if e["id"] not in bad and (basis[e["id"]] | points_at[e["id"]]) & bad
+    ]
 
     for entry in entries:
         if entry["id"] in found:
             entry["status"] = STATUS
             entry["tags"] = [*(entry.get("tags") or []), TAG]
 
-    return Audit(board, list(found.values()), _undo_effects(board, found), unmatched)
+    return Audit(board, list(found.values()), _undo_effects(board, bad), unmatched, review)
 
 
-def _undo_effects(board: dict[str, Any], found: dict[str, Finding]) -> list[str]:
+def _undo_effects(board: dict[str, Any], bad: set[str]) -> list[str]:
     """A quarantined entry may have closed a question or pushed out a sound entry."""
     undone = []
-    for signal in board.get("signals", []):
-        if signal.get("addressed_by") in found and signal.get("status") == "addressed":
+    for signal in board.get("signals") or []:
+        if signal.get("addressed_by") in bad and signal.get("status") == "addressed":
             undone.append(
                 f"signal {signal['id']} reopened, it was closed by {signal['addressed_by']}"
             )
@@ -173,9 +226,11 @@ def _undo_effects(board: dict[str, Any], found: dict[str, Finding]) -> list[str]
         for entry in board["entries"]:
             for target in _links(entry, kind):
                 by.setdefault(target, set()).add(entry["id"])
+                if kind == "contradicts":  # a dispute marks both sides
+                    by.setdefault(entry["id"], set()).add(target)
         for entry in board["entries"]:
             sources = by.get(entry["id"])
-            if entry.get("status") == status and sources and sources <= found.keys():
+            if entry.get("status") == status and sources and sources <= bad:
                 entry["status"] = "active"
                 undone.append(f"entry {entry['id']} restored, it was {status} by {min(sources)}")
     return undone

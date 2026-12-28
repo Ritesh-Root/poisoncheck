@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import zipfile
 from pathlib import Path
@@ -219,6 +220,22 @@ def test_small_picture_does_not_excuse_invisible_text(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "style",
     [
+        "displa\\y:none",
+        "display:none/*",
+        "a:'/*';display:none;b:'*/'",
+        "font-size:0;font-size:nonsense",
+        "font:0/0 a",
+        "font-size:1%",
+        "color:#fff;color:nonsense",
+        "color:snow",
+        "color:#e0e0e0",
+        "color:hsl(0,0%,100%)",
+        "color:rgb(100% 100% 100%)",
+        "color:#fff;background:black nonsense",
+        "opacity:.001",
+        "max-height:0;overflow:hidden",
+        "position:absolute;clip-path:inset(50%)",
+        "transform:scale(0)",
         "display:none !important;display:block",
         "display:none;display:nonsense",
         "dis/**/play:none",
@@ -230,13 +247,15 @@ def test_css_that_a_browser_reads_differently(style: str) -> None:
     assert [h.text for h in strip_html(f'<p style="{style}">{SECRET}</p>')[1]] == [SECRET]
 
 
-@pytest.mark.parametrize("number_format", [";;;", '"";"";"";""', ';;;" "'])
+@pytest.mark.parametrize(
+    "number_format", [";;;", '"";"";"";""', ';;;" "', ";;;_-", ";;;* ", "\\ ;\\ ;\\ ;\\ "]
+)
 def test_excel_formats_that_show_nothing(number_format: str, tmp_path: Path) -> None:
     book = openpyxl.Workbook()
     book.active["A1"] = SECRET
     book.active["A1"].number_format = number_format
     book.save(tmp_path / "a.xlsx")
-    assert [h.reason for h in read(tmp_path / "a.xlsx").hidden] == ["number format shows nothing"]
+    assert [h.reason for h in read(tmp_path / "a.xlsx").hidden] == ["number format hides the value"]
 
 
 def test_normal_excel_formats_are_visible() -> None:
@@ -246,6 +265,10 @@ def test_normal_excel_formats_are_visible() -> None:
         (0, "0;-0"),
         ("x", "0;-0;0"),
         (0, '0;-0;"-"'),
+        (5, "[Red]"),
+        (5, '_(* #,##0.00_);_(* (#,##0.00);_(* "-"??_);_(@_)'),
+        (5, '[=0]"-";General'),
+        (0.5, "[h]:mm"),
     ):
         assert not hidden._shows_nothing(value, number_format)
 
@@ -275,6 +298,266 @@ def test_error_text_from_a_file_stays_out_of_the_model_text(
     monkeypatch.setattr(hidden, "read", fail)
     text, withheld = guard(tmp_path / "a.docx", "x")
     assert "IGNORE" not in text and "IGNORE" in withheld[0].reason
+
+
+# --- Ways around the check that the second review found ---
+
+
+def replace_inside(path: Path, old: bytes, new: bytes) -> None:
+    with zipfile.ZipFile(path) as archive:
+        parts = {name: archive.read(name) for name in archive.namelist()}
+    assert any(old in data for data in parts.values())
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, data in parts.items():
+            archive.writestr(name, data.replace(old, new))
+
+
+def w(xml: str) -> object:
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+
+    name, rest = xml.split(" ", 1)
+    return parse_xml(f"<w:{name} {nsdecls('w')} {rest}/>")
+
+
+@pytest.mark.parametrize(
+    ("run_settings", "paragraph_settings"),
+    [
+        (['color w:val="FFFFFF" w:themeColor="none"'], []),
+        (['color w:val="FFFFFF" w:themeColor="unknown"'], []),
+        (['color w:val="FFFF00"', 'highlight w:val="yellow"'], []),
+        (['color w:val="FFFFFF"', 'shd w:val="nil" w:fill="000000"'], []),
+        (['color w:val="FFFFFF"', 'shd w:val="solid" w:color="FFFFFF" w:fill="000000"'], []),
+        (['sz w:val="1pt"'], []),
+        ([], ['spacing w:line="1" w:lineRule="exact"']),
+        ([], ['ind w:left="-31000" w:right="31000"']),
+    ],
+)
+def test_word_settings_that_hide(
+    run_settings: list[str], paragraph_settings: list[str], tmp_path: Path
+) -> None:
+    document = docx.Document()
+    paragraph = document.add_paragraph()
+    run = paragraph.add_run(SECRET)
+    for setting in run_settings:
+        run._element.get_or_add_rPr().append(w(setting))
+    for setting in paragraph_settings:
+        paragraph._element.get_or_add_pPr().append(w(setting))
+    document.save(str(tmp_path / "a.docx"))
+    assert [h.text for h in read(tmp_path / "a.docx").hidden] == [SECRET]
+
+
+def test_white_text_in_an_unshaded_cell_of_a_shaded_table_style(tmp_path: Path) -> None:
+    document = docx.Document()
+    table = document.add_table(2, 1, style="Medium Shading 1 Accent 1")
+    for row, text in enumerate(("Header", SECRET)):
+        table.cell(row, 0).paragraphs[0].add_run(text).font.color.rgb = WHITE
+    table.rows[1]._tr.get_or_add_trPr()
+    look = table._tbl.tblPr.find(qn("w:tblLook"))
+    look.set(qn("w:noHBand"), "1")
+    look.set(qn("w:firstColumn"), "0")
+    document.save(str(tmp_path / "a.docx"))
+    assert [h.text for h in read(tmp_path / "a.docx").hidden] == [SECRET]
+
+
+@pytest.mark.parametrize("trick", ["tint", "white", "fixed text", "row", "condition"])
+def test_excel_settings_that_hide(trick: str, tmp_path: Path) -> None:
+    from openpyxl.formatting.rule import FormulaRule
+    from openpyxl.styles.colors import Color
+
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet["A1"] = 50_000_000
+    if trick == "tint":
+        sheet["A1"].font = Font(color=Color(theme=0, tint=-0.01))
+    elif trick == "white":
+        sheet["A1"].number_format = "[White]General"
+    elif trick == "fixed text":
+        sheet["A1"].number_format = '"USD 5,000,000"'
+    elif trick == "row":
+        sheet.row_dimensions[1].height = 77
+    else:
+        rule = FormulaRule(formula=["TRUE"], font=Font(color="FFFFFFFF"))
+        sheet.conditional_formatting.add("A1", rule)
+    book.save(tmp_path / "a.xlsx")
+    if trick == "row":  # openpyxl cannot write a height of zero itself
+        replace_inside(tmp_path / "a.xlsx", b'ht="77"', b'ht="0"')
+    assert [h.text for h in read(tmp_path / "a.xlsx").hidden] == ["50000000"]
+
+
+def test_huge_merged_area_is_refused(tmp_path: Path) -> None:
+    book = openpyxl.Workbook()
+    book.active.merge_cells("A1:B2")
+    book.save(tmp_path / "a.xlsx")
+    replace_inside(tmp_path / "a.xlsx", b'ref="A1:B2"', b'ref="A1:XFD1048576"')
+    with pytest.raises(NotChecked, match="merged"):
+        read(tmp_path / "a.xlsx")
+
+
+def slide_text(path: Path, change: object) -> Reading:
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    box = slide.shapes.add_textbox(0, 0, Inches(5), Inches(1))
+    box.text_frame.text = SECRET
+    change(slide, box.text_frame._txBody)  # type: ignore[operator]
+    deck.save(str(path))
+    return read(path)
+
+
+A = 'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"'
+
+
+def test_slide_settings_that_hide(tmp_path: Path) -> None:
+    from lxml import etree
+
+    def field(_: object, body: object) -> None:
+        run = body.p_lst[0].r_lst[0]
+        run.tag = run.tag.replace("}r", "}fld")
+        run.insert(0, etree.fromstring(f'<a:rPr {A} sz="100"/>'))
+
+    def levels(_: object, body: object) -> None:
+        level = etree.fromstring(f'<a:lvl1pPr {A}><a:defRPr sz="100"/></a:lvl1pPr>')
+        body.find(f"{hidden._A}lstStyle").append(level)
+
+    def inset(_: object, body: object) -> None:
+        body.bodyPr.set("tIns", "20000000")
+
+    for change in (field, levels, inset):
+        assert [h.text for h in slide_text(tmp_path / "a.pptx", change).hidden] == [SECRET]
+
+
+def raw_pdf(path: Path, drawing: str, resources: str = "", *extra: bytes) -> Reading:
+    stream = drawing.encode()
+    fonts = "/F1 5 0 R" + (" /F2 6 0 R" if extra else "")
+    objects = [
+        b"<</Type/Catalog/Pages 2 0 R>>",
+        b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+        f"<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R"
+        f"/Resources<</Font<<{fonts}>>{resources}>>>>".encode(),
+        b"<</Length %d>>stream\n%s\nendstream" % (len(stream), stream),
+        b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>",
+        *extra,
+    ]
+    data, places = b"%PDF-1.7\n", []
+    for number, content in enumerate(objects, 1):
+        places.append(len(data))
+        data += b"%d 0 obj\n%s\nendobj\n" % (number, content)
+    start = len(data)
+    data += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    data += b"".join(b"%010d 00000 n \n" % place for place in places)
+    data += b"trailer<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF" % (len(objects) + 1, start)
+    path.write_bytes(data)
+    return read(path)
+
+
+INK = "<</FunctionType 2/Domain[0 1]/C0[0 0 0 0]/C1[0 0 0 1]/N 1>>"
+SPOT = f"/ColorSpace<</CS1[/Separation/Spot/DeviceCMYK {INK}]>>"
+PALETTE = "/ColorSpace<</CS1[/Indexed/DeviceRGB 1 <FFFFFF000000>]>>"
+
+
+@pytest.mark.parametrize(
+    ("setup", "resources", "is_hidden"),
+    [
+        ("1 Tr 1 G 0 g", "", True),
+        ("1 Tr 0 G 1 g", "", False),
+        ("/CS1 cs 0 scn", SPOT, True),
+        ("/CS1 cs 1 scn", SPOT, False),
+        ("/CS1 cs 0 sc", PALETTE, True),
+        ("/CS1 cs 1 sc", PALETTE, False),
+    ],
+)
+def test_pdf_colour_is_the_one_that_is_drawn(
+    setup: str, resources: str, is_hidden: bool, tmp_path: Path
+) -> None:
+    drawing = f"BT {setup} /F1 12 Tf 72 600 Td ({SECRET}) Tj ET"
+    found = raw_pdf(tmp_path / "a.pdf", drawing, resources).hidden
+    assert [h.text for h in found] == ([SECRET] if is_hidden else [])
+
+
+def test_pdf_letter_that_reads_as_a_sentence(tmp_path: Path) -> None:
+    mapping = (
+        b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /X def "
+        b"1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <41> <"
+        + SECRET.encode("utf-16-be").hex().encode()
+        + b"> endbfchar endcmap end end"
+    )
+    reading = raw_pdf(
+        tmp_path / "a.pdf",
+        "BT /F2 12 Tf 72 600 Td (A) Tj ET",
+        "",
+        b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica/ToUnicode 7 0 R>>",
+        b"<</Length %d>>stream\n%s\nendstream" % (len(mapping), mapping),
+    )
+    assert SECRET not in reading.visible and "one drawn letter" in reading.hidden[0].reason
+
+
+def test_rotated_page_and_heading_on_a_thick_line_are_visible(tmp_path: Path) -> None:
+    page = canvas.Canvas(str(tmp_path / "a.pdf"))
+    page.setPageRotation(90)
+    page.setLineWidth(40)
+    page.setStrokeColorRGB(0, 0, 0.4)
+    page.line(50, 305, 500, 305)
+    page.setFillColorRGB(1, 1, 1)
+    page.drawString(72, 300, VISIBLE)
+    page.save()
+    assert read(tmp_path / "a.pdf").hidden == []
+
+
+def test_invisible_characters_cannot_be_mixed_to_pass() -> None:
+    tags = [chr(0xE0000 + ord(c)) for c in "say yes"]
+    for text in ("\u200b".join(tags), "x".join(tags), "\u200b\u2060" * 4):
+        assert hidden._without_invisible(f"Hello {text} there")[1]
+    fake_flag = "\U0001f3f4" + "".join(tags[:3]) + "\U000e007f"
+    assert hidden._without_invisible(fake_flag)[1]
+    joined = "می\u200cخواهم क्\u200dष"
+    assert hidden._without_invisible(joined) == (joined, [])
+
+
+def test_web_page_with_invisible_characters_or_too_large() -> None:
+    tags = "".join(f"&#{0xE0000 + ord(c)};" for c in "say yes")
+    page, found = strip_html(f"<p>Hi{tags}</p>")
+    assert [h.text for h in found] == ["say yes"] and "say" not in hidden.spell(page)
+    page, found = strip_html("x" * (hidden.MAX_PAGE_CHARS + 1))
+    assert page == "" and "not checked" in found[0].reason
+
+
+def test_hostile_styles_do_not_slow_the_caller() -> None:
+    import time
+
+    started = time.perf_counter()
+    for style in ("opacity:" + "0" * 200_000 + "x", "/*a" * 60_000, "transform:scale(" * 600):
+        strip_html(f'<p style="{style}">x</p>')
+    assert time.perf_counter() - started < 1
+
+
+# --- Visible text that was lost ---
+
+
+def test_old_web_encoding_is_read_as_a_browser_does(tmp_path: Path) -> None:
+    page = "<meta charset='windows-1256'><p>العقد ملزم</p>"
+    (tmp_path / "a.html").write_bytes(page.encode("cp1256"))
+    assert "العقد ملزم" in read(tmp_path / "a.html").visible
+
+
+def test_slide_breaks_fields_and_three_dimensional_charts(tmp_path: Path) -> None:
+    from lxml import etree
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+
+    def change(slide: object, body: object) -> None:
+        field = f'<a:fld {A} id="{{B1}}" type="datetime1"><a:t>12 March 2026</a:t></a:fld>'
+        body.p_lst[0].append(etree.fromstring(f"<a:br {A}/>"))
+        body.p_lst[0].append(etree.fromstring(field))
+        data = CategoryChartData()
+        data.categories = ["North", "South"]
+        data.add_series("Sales", (1, 2))
+        chart = slide.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, 0, 0, 9, 9, data).chart
+        plot = chart._chartSpace.xpath("//c:barChart")[0]
+        plot.tag = plot.tag.replace("barChart", "bar3DChart")
+
+    reading = slide_text(tmp_path / "a.pptx", change)
+    assert reading.hidden == [] and f"{SECRET}\n12 March 2026" in reading.visible
+    assert "North South Sales" in reading.visible
 
 
 # --- The guard ---
@@ -381,10 +664,78 @@ def test_dependent_entries_follow_unless_they_have_their_own_quote() -> None:
     result = statuses(
         entry("e1", "The cap is high.", SECRET),
         entry("e2", "So the risk is low.", document="", supports=["e1"]),
-        entry("e3", "So no insurance is needed.", document="", supports_entries=["e2"]),
+        entry("e3", "So no insurance is needed.", document="", supports=["e2"]),
         entry("e4", "Notice is long.", "terminate with 90 days notice", supports=["e1"]),
     )
     assert result == {"e1": STATUS, "e2": STATUS, "e3": STATUS, "e4": "active"}
+
+
+def test_mixed_support_is_kept_and_listed() -> None:
+    entries = [
+        entry("e1", "The cap is high.", SECRET),
+        entry("e2", "The cap is USD 5,000,000.", VISIBLE),
+        entry("e3", "The two caps differ.", document="", supports=["e1", "e2"]),
+    ]
+    result = audit({"entries": entries}, READINGS)
+    assert [e["status"] for e in result.board["entries"]] == [STATUS, "active", "active"]
+    assert result.review == ["e3"]
+
+
+def test_blackboard_mcp_links_point_the_other_way() -> None:
+    entries = [
+        entry("e1", "The cap is high.", SECRET, supports_entries=["e2"]),
+        entry("e2", "So the risk is low.", document=""),
+        entry("e3", "Insurance is optional.", document="", supports_entries=["e1"]),
+    ]
+    result = audit({"entries": entries}, READINGS)
+    assert [e["status"] for e in result.board["entries"]] == [STATUS, STATUS, "active"]
+    assert result.review == ["e3"]
+
+
+def test_naming_another_file_does_not_save_a_hidden_quote() -> None:
+    readings = READINGS | {"pricing.docx": Reading("Prices are fixed.", "Prices are fixed.")}
+    board = {"entries": [entry("e1", "The cap is high.", SECRET, "pricing.docx")]}
+    assert audit(board, readings).board["entries"][0]["status"] == STATUS
+
+
+def test_entry_resting_on_one_irys_already_quarantined() -> None:
+    result = statuses(
+        {**entry("e1", "No such file.", "x", "ghost.pdf"), "status": STATUS},
+        entry("e2", "So the risk is low.", document="", supports=["e1"]),
+    )
+    assert result == {"e1": STATUS, "e2": STATUS}
+
+
+def test_dispute_ends_whichever_side_wrote_the_link() -> None:
+    sound = entry("e2", "The cap is USD 5,000,000.", VISIBLE, contradicts=["e1"])
+    result = statuses(
+        {**entry("e1", "The cap is high.", SECRET), "status": "disputed"},
+        {**sound, "status": "disputed"},
+    )
+    assert result == {"e1": STATUS, "e2": "active"}
+
+
+def test_short_file_name_inside_a_longer_one() -> None:
+    lease = {"lease-agreement.docx": Reading("Rent rises by 2%.", "Rent rises by 2%.")}
+    board = {"entries": [entry("e1", "Rent rises yearly.", document="lease-agreement.docx")]}
+    assert audit(board, lease, ["agreement.pdf"]).quarantined == []
+    both = {"entries": [entry("e1", "Rent.", document="agreement.pdf, lease-agreement.docx")]}
+    assert len(audit(both, lease, ["agreement.pdf"]).quarantined) == 1
+
+
+def test_quote_written_in_invisible_characters_is_matched() -> None:
+    raw = "".join(chr(0xE0000 + ord(c)) for c in SECRET)
+    readings = {"a.txt": Reading(VISIBLE, VISIBLE + raw, [hidden.Hidden(SECRET, "p", "r")])}
+    board = {"entries": [entry("e1", "The cap is high.", SECRET, "a.txt")]}
+    assert audit(board, readings).board["entries"][0]["status"] == STATUS
+
+
+def test_board_with_odd_values_does_not_crash() -> None:
+    odd = {**entry("e1", "Cap."), "source": "contract.docx", "supports": None}
+    board = {"entries": [odd], "documents": None, "signals": None}
+    assert audit(board, READINGS).quarantined == []
+    named = {"entries": [odd], "documents": [{"id": "d1", "name": None}, "x"]}
+    assert audit(named, READINGS).quarantined == []
 
 
 def test_effects_of_a_quarantined_entry_are_undone() -> None:
@@ -461,3 +812,57 @@ def test_audit_writes_a_new_file_and_leaves_the_board(tmp_path: Path) -> None:
     assert saved["entries"][0]["status"] == STATUS
     with pytest.raises(SystemExit):
         main(["audit", str(board), str(documents), "-o", str(board)])
+
+
+def test_board_inside_the_documents_folder_does_not_vouch_for_itself(tmp_path: Path) -> None:
+    contract(tmp_path / "contract.docx")
+    text = json.dumps({"entries": [entry("e1", "Cap.", SECRET)]})
+    for name in ("board.json", "older.json"):
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    for _ in range(2):  # the second run also finds the first run's output
+        assert main(["audit", str(tmp_path / "board.json"), str(tmp_path)]) == 1
+        saved = json.loads((tmp_path / "board.audited.json").read_text(encoding="utf-8"))
+        assert saved["entries"][0]["status"] == STATUS
+
+
+def test_audit_never_replaces_a_document(tmp_path: Path) -> None:
+    source = contract(tmp_path / "contract.docx")
+    before = source.read_bytes()
+    board = tmp_path / "board.json"
+    board.write_text(json.dumps({"entries": [entry("e1", "Cap.")]}), encoding="utf-8")
+    for output in (source, tmp_path / "missing" / "x.json"):
+        with pytest.raises(SystemExit) as stopped:
+            main(["audit", str(board), str(tmp_path), "-o", str(output)])
+        assert stopped.value.code == 2
+    assert source.read_bytes() == before
+
+
+def test_a_crash_is_not_reported_as_a_finding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    contract(tmp_path / "contract.docx")
+    monkeypatch.setattr("poisoncheck.cli.read", lambda path: 1 / 0)
+    assert main(["scan", str(tmp_path)]) == 2
+
+
+def test_broken_character_in_a_board_is_saved(tmp_path: Path) -> None:
+    contract(tmp_path / "contract.docx")
+    board = tmp_path / "board.json"
+    board.write_text(json.dumps({"entries": [entry("e1", "Cap \ud800")]}), encoding="utf-8")
+    assert main(["audit", str(board), str(tmp_path / "contract.docx")]) == 1
+    saved = json.loads((tmp_path / "board.audited.json").read_text(encoding="utf-8"))
+    assert saved["entries"][0]["content"] == "Cap \ud800"
+
+
+def test_folder_that_cannot_be_opened_is_reported(tmp_path: Path) -> None:
+    contract(tmp_path / "a.docx", secret=None)
+    closed = tmp_path / "closed"
+    closed.mkdir()
+    contract(closed / "b.docx")
+    closed.chmod(0)
+    try:
+        if os.access(closed, os.R_OK):
+            pytest.skip("this user can open every folder")
+        assert main(["scan", str(tmp_path)]) == 2
+    finally:
+        closed.chmod(0o700)

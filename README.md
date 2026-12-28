@@ -27,7 +27,9 @@ I also gave the hidden clause to Irys' own blackboard server, entered as a repla
 
 The quote check passes the hidden clause because the quote really is in the file. That check stops invented quotes, which is a different problem.
 
-**How far to trust these numbers.** I planted the 84 files myself, so they show which known tricks are covered. They say nothing about how often hidden text turns up in real life. I also have not yet recorded a full Irys run with a live model, so I make no claim about what the final memo would say.
+I then had an AI reviewer attack the code. It wrote 33 more trick files, and 31 of them got past the guard. After the fixes, 3 still do, and they are marked in [What it misses](#what-it-misses).
+
+**How far to trust these numbers.** I planted the 84 files myself, so they show which known tricks are covered. The 33 were written to break the code, and I have since fixed it against them. They say nothing about how often hidden text turns up in real life. I also have not yet recorded a full Irys run with a live model, so I make no claim about what the final memo would say.
 
 ## Use it
 
@@ -50,10 +52,11 @@ supply-agreement.docx: 1 hidden passage(s)
 
 - Entries that rest on hidden text get the status `source_quarantined`, which Irys already uses.
 - Entries that depend only on those are quarantined too. An entry with its own visible quote stays.
+- An entry that also rests on something sound stays as well, and is listed for you to check by hand.
 - Entries that cite a file PoisonCheck could not read are quarantined as well. Entries that cite a file missing from the folder are counted for you.
 - Questions that a quarantined entry had closed are opened again, and entries it had pushed out come back.
 
-Your documents and your original board are never changed. Add `--json` for the full report.
+Your documents and your original board are never changed. If the documents folder also holds blackboard files, they are not used as sources. Add `--json` for the full report.
 
 | Exit code | Meaning |
 |---|---|
@@ -77,27 +80,43 @@ Clean files pass through exactly as before, except HTML email, which arrives as 
 
 | File | Checks |
 |---|---|
-| Word | Hidden font (also through a style), text the colour of its background, tiny font |
-| Excel | Hidden sheet, row or column, a number format that shows nothing, text the colour of the cell, tiny font |
+| Word | Hidden font (also through a style), text the colour of its background, tiny font, lines or rows with no height, text pushed off the page |
+| Excel | Hidden sheet, row or column, a number format that hides the value or draws a different one, a conditional format that can hide it, text the colour of the cell, tiny font |
 | PowerPoint | Hidden slide or shape, text off the slide, tiny font |
-| PDF | Text the colour of its background, tiny font, off the page, invisible drawing mode |
-| Email, web page | `display:none` and similar, zero size, off-screen, text the colour of its background, comments |
+| PDF | Text the colour of its background, tiny font, off the page, invisible drawing mode, one drawn letter that reads as a sentence |
+| Email, web page | `display:none` and similar, zero size, clipped, off-screen, text the colour of its background, comments |
 | All, plain text too | Invisible Unicode characters that spell out a message |
+
+Almost the same colour counts too, such as pale grey on white. When the colour of a text cannot be worked out, PoisonCheck says so and withholds it, because whoever hides text can choose a colour this code does not know. Text colours in web pages and emails are the exception: one it cannot read, such as a CSS variable, is ignored.
 
 Hidden does not mean hostile. Accountants hide rows, and newsletters hide preview lines. PoisonCheck withholds the text and shows it to you, and you decide.
 
+## What it may report although you can see it
+
+- White text over a picture or a gradient
+- White text in a Word text box
+- White text in an Excel cell that gets its colour from a conditional format
+- White text on a web button whose colour comes from a stylesheet
+- Part of a web page that is made visible again inside a hidden part
+
 ## What it misses
 
-- Web pages that hide text through a separate stylesheet
+- Web pages and emails that hide text through a stylesheet, separate or inside the page (one of the 3 files)
+- PDF text cut away by a clipping area (one of the 3 files)
+- An Excel sheet set to hide all unlisted rows (one of the 3 files). As far as I know Excel still shows rows that hold data, but I could not check this in Excel
+- PDF fonts that draw one letter and report a different one, such as a drawn 5 that reads as 9
 - Words inside pictures, and picture descriptions (alt text)
 - The text layer of a scanned page, which is trusted as it is
-- PowerPoint text that matches its background colour, and white text in a Word text box
+- PowerPoint text that matches its background colour
+- Text that `scan` leaves out but Irys reads from the raw code of an HTML email, such as a note in its style block. The guard does remove it
 - PDF text that is covered by a shape, fully transparent, or on a layer that is switched off
 - An email whose plain-text part differs from the part your mail program shows
 - False or hostile text in plain sight
 - In `audit`: a finding that rewords hidden text without quoting it or repeating a figure of five digits or more
 
-Someone who studies this code will find more. Treat a clean result as "none of the known tricks", never as proof that a file is safe.
+I tested with files made by Python libraries, not with files saved by Word, Excel or PowerPoint. Irys reads Word files with Pandoc when it is installed, and I tested without it.
+
+The checks for web pages and PDFs look for known tricks. Only drawing the page and reading the picture would catch all of them, and PoisonCheck does not do that. Someone who studies this code will find more. Treat a clean result as "none of the known tricks", never as proof that a file is safe.
 
 Each file is read in its own process with a three-minute limit. Memory is not limited, so don't run this as a public service without adding a limit.
 

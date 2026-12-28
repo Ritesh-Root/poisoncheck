@@ -19,10 +19,30 @@ def _safe(text: str, limit: int = 160) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def _read_folder(folder: Path) -> tuple[dict[str, Reading], dict[str, str], list[str]]:
-    files = [folder] if folder.is_file() else sorted(p for p in folder.rglob("*") if p.is_file())
+def _files(folder: Path) -> tuple[list[Path], dict[Path, str]]:
+    """Every file below the folder, and the folders that could not be opened."""
+    if folder.is_file():
+        return [folder], {}
+    files: list[Path] = []
+    closed: dict[Path, str] = {}
+
+    def note(error: OSError) -> None:
+        closed[Path(error.filename)] = f"folder not opened ({type(error).__name__})"
+
+    for parent, folders, names in folder.walk(on_error=note):
+        files += [p for n in names if (p := parent / n).is_file() or p.is_symlink()]
+        links = [p for n in folders if (p := parent / n).is_symlink()]
+        closed |= dict.fromkeys(links, "linked folder, not followed")
+    return sorted(files), closed
+
+
+def _read_folder(
+    folder: Path, leave_out: set[Path]
+) -> tuple[dict[str, Reading], dict[str, str], list[str]]:
+    files, closed = _files(folder)
+    files = [p for p in files if p.resolve() not in leave_out]
     base = folder.parent if folder.is_file() else folder
-    name = {p: p.relative_to(base).as_posix() for p in files}
+    name = {p: p.relative_to(base).as_posix() for p in [*files, *closed]}
     wanted = [p for p in files if p.suffix.lower() in SUPPORTED]
 
     def attempt(path: Path) -> Reading | str:
@@ -35,7 +55,19 @@ def _read_folder(folder: Path) -> tuple[dict[str, Reading], dict[str, str], list
         results = dict(zip(wanted, pool.map(attempt, wanted), strict=True))
     readings = {name[p]: r for p, r in results.items() if isinstance(r, Reading)}
     failed = {name[p]: r for p, r in results.items() if isinstance(r, str)}
+    failed |= {name[p]: why for p, why in closed.items()}
     return readings, failed, [name[p] for p in files if p not in results]
+
+
+def _is_board(name: str, reading: Reading) -> bool:
+    """A blackboard repeats what Irys read, so it must not vouch for that text."""
+    if not name.lower().endswith(".json") or reading.hidden:
+        return False
+    try:
+        entries = json.loads(reading.full)["entries"]
+        return bool(entries) and all("id" in e and "content" in e for e in entries)
+    except (ValueError, KeyError, TypeError):
+        return False
 
 
 def _print_documents(
@@ -59,6 +91,14 @@ def _print_documents(
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _run(argv)
+    except Exception as error:  # Python would exit with 1, which here means "hidden text found"
+        print(f"Stopped: {type(error).__name__}: {_safe(str(error))}", file=sys.stderr)
+        return INCOMPLETE
+
+
+def _run(argv: list[str] | None) -> int:
     parser = argparse.ArgumentParser(
         prog="poisoncheck",
         description="Finds document text that a person cannot see but an AI reads.",
@@ -81,11 +121,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.documents.exists():
         parser.error(f"{args.documents} does not exist")
-    board = None
+    board, leave_out = None, set[Path]()
     if args.command == "audit":
         output = args.output or args.board.with_suffix(".audited.json")
         if output.resolve() == args.board.resolve():
             parser.error("the output would overwrite the original board")
+        if output.exists() and not output.name.endswith(".audited.json"):
+            parser.error(f"{output} already exists, choose a new name for the output")
+        if not output.parent.is_dir():
+            parser.error(f"the folder {output.parent} does not exist")
+        leave_out = {args.board.resolve(), output.resolve()}
         try:
             board = json.loads(args.board.read_text(encoding="utf-8"))
             if not all("id" in entry for entry in board["entries"]):
@@ -93,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, KeyError, TypeError) as error:
             parser.error(f"{args.board} is not a readable blackboard file ({type(error).__name__})")
 
-    readings, failed, skipped = _read_folder(args.documents)
+    readings, failed, skipped = _read_folder(args.documents, leave_out)
     report: dict[str, object] = {
         "hidden": {n: [asdict(h) for h in r.hidden] for n, r in readings.items() if r.hidden},
         "checked": list(readings),
@@ -101,12 +146,17 @@ def main(argv: list[str] | None = None) -> int:
         "skipped": skipped,
     }
     if board is not None:
-        result = audit(board, readings, failed)
-        output.write_text(json.dumps(result.board, indent=2, ensure_ascii=False), encoding="utf-8")
+        boards = [name for name, reading in readings.items() if _is_board(name, reading)]
+        result = audit(board, {n: r for n, r in readings.items() if n not in boards}, failed)
+        # Encoded before the file is opened, so a failure cannot empty an earlier result.
+        text = json.dumps(result.board, indent=2, ensure_ascii=False)
+        output.write_bytes(text.encode("utf-8", "backslashreplace"))
         report |= {
             "quarantined": [asdict(f) for f in result.quarantined],
             "undone": result.undone,
             "unmatched": result.unmatched,
+            "review": result.review,
+            "other_boards": boards,
             "output": str(output),
         }
     if args.json:
@@ -128,6 +178,13 @@ def main(argv: list[str] | None = None) -> int:
                     f"  {len(result.unmatched)} entries cite a file that is not in this folder, "
                     "so they were not compared with it"
                 )
+            if result.review:
+                print(
+                    f"  Check by hand, linked to a quarantined entry: "
+                    f"{_safe(', '.join(result.review))}"
+                )
+            if boards:
+                print(f"  {len(boards)} other blackboard file(s) here were not used as sources")
             print(f"Saved to {output}. The original board was not changed.")
 
     if failed or not readings:
