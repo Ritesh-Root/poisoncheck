@@ -1133,10 +1133,17 @@ class _Rule:
         return float(token.value) / (100 if token.type == "percentage" else 1)
 
 
-def _length(token: Any, parent: float | None = 12.0, root: float | None = 12.0) -> float | None:
+def _length(
+    token: Any,
+    parent: float | None = 12.0,
+    root: float | None = 12.0,
+    whole: float | None = 600.0,  # what 100% stands for: a window or a parent box
+) -> float | None:
     """A CSS length in points, or None when it is not one or rests on a size that is unknown."""
+    if token.type in ("dimension", "percentage") and token.value == 0:
+        return 0.0
     if token.type == "percentage":
-        return float(token.value) * 6  # the whole window or parent stands for 600 points
+        return None if whole is None else whole * token.value / 100
     if token.type == "number":
         return 0.0 if token.value == 0 else None
     if token.type != "dimension":
@@ -1198,9 +1205,9 @@ _CANNOT_TELL = "a style that could not be checked"
 
 
 def _reach(name: str, placed: bool) -> float | None:
-    """How far a property has to move text before it has left the page: 100 or 1,000 pixels."""
+    """How far a property has to move text before it has left the page: 100 or 800 pixels."""
     if name.startswith("margin"):
-        return 750
+        return 600
     if name == "text-indent" or (
         placed and name.startswith(("left", "top", "right", "bottom", "inset"))
     ):
@@ -1232,6 +1239,10 @@ def _css_hides(rules: list[_Rule], size: float | None, root: float | None) -> st
             if any(token.type == "function" for token in rule.tokens):
                 return _CANNOT_TELL
             lengths = [n for t in rule.tokens if (n := _length(t, size, root)) is not None]
+            unknown = [t for t in rule.tokens if t.type == "dimension"]
+            unknown = [t for t in unknown if _length(t, size, root) is None]
+            if any(box or t.value < 0 for t in unknown):
+                return _CANNOT_TELL
             if reach and min(lengths, default=0) <= -reach:
                 return "off-screen"
             if box and min(lengths, default=1) <= 0.75:
@@ -1272,8 +1283,6 @@ def _css_size(rule: _Rule, look: _Look, now: float | None) -> float | None:
         return parent
     if rule.name == "font-size" and len(rule.tokens) == 1:
         token = rule.tokens[0]
-        if token.type == "percentage":
-            return None if parent is None else parent * token.value / 100
         if rule.text in ("smaller", "larger"):
             step = _SMALLER if rule.text == "smaller" else 1 / _SMALLER
             return None if parent is None else parent * step
@@ -1283,10 +1292,10 @@ def _css_size(rule: _Rule, look: _Look, now: float | None) -> float | None:
             return min(token.value * 0.75, now)
         if token.type == "function" and token.lower_name in ("min", "max", "clamp"):
             parts = [t for t in token.arguments if t.type not in ("whitespace", "comment")]
-            sizes = [_length(t, parent, look.root) for t in parts if t != ","]
+            sizes = [_length(t, parent, look.root, parent) for t in parts if t != ","]
             smallest = min((s for s in sizes if s is not None), default=0.0)
             return smallest if None not in sizes and smallest > TINY_PT else None
-        return _length(token, parent, look.root)
+        return _length(token, parent, look.root, parent)
     if rule.name == "font-size":
         return now  # no browser accepts more than one value
     # font: the size is the first length. The rule may be invalid, so the old size stays possible.
@@ -1300,9 +1309,7 @@ def _css_size(rule: _Rule, look: _Look, now: float | None) -> float | None:
         if token.type in ("dimension", "percentage") or (
             token.type == "number" and not token.value
         ):
-            size = _length(token, parent, look.root)
-            if token.type == "percentage":
-                size = None if parent is None else parent * token.value / 100
+            size = _length(token, parent, look.root, parent)
             return None if now is None or size is None else min(size, now)
     return now
 
