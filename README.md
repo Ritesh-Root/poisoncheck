@@ -140,7 +140,7 @@ Hidden does not mean hostile. Accountants hide rows, and newsletters hide previe
 ## What it misses
 
 - Web pages and emails that hide text through a stylesheet, separate or inside the page
-- Rare style properties that can hide text, such as `filter`, `mask` or `-webkit-text-fill-color`, and positions given as a calculation
+- Rare style properties that can hide text, such as `filter`, `mask` or `-webkit-text-fill-color`, and positions or sizes given as a calculation or a CSS variable
 - PDF fonts that draw one letter and report a different one, such as a drawn 5 that reads as 9
 - Words inside pictures, and picture descriptions (alt text)
 - The text layer of a scanned page, which is trusted as it is

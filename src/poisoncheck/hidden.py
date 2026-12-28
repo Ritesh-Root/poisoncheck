@@ -1075,6 +1075,7 @@ _CSS_UNITS = {"px": 0.75, "pt": 1, "pc": 12, "in": 72, "cm": 28.35, "mm": 2.835,
 _CSS_UNITS |= {"em": 12, "rem": 12, "ex": 6, "ch": 6}
 _CSS_UNITS |= dict.fromkeys(("vw", "vh", "vmin", "vmax"), 6)
 _ALPHA_SEEN = 0.1
+_SMALLER = 1 / 1.2  # what "smaller" and <small> do in a browser
 
 
 def _css_color(value: Any) -> tuple[Color, float] | None:
@@ -1095,9 +1096,20 @@ def _css_color(value: Any) -> tuple[Color, float] | None:
 
 
 def _old_color(value: str) -> Color | None:
-    """An attribute such as bgcolor, where the # may be missing."""
-    found = _css_color(value) or _css_color(f"#{value.strip()}")
-    return found[0] if found else None
+    """An attribute such as bgcolor. The HTML standard makes a colour out of almost any text."""
+    value = value.strip().lower()
+    if not value or value == "transparent":
+        return None
+    if re.fullmatch(r"[a-z]+|#[0-9a-f]{3}", value) and (found := _css_color(value)):
+        return found[0]
+    digits = re.sub(r"[^0-9a-f]", "0", re.sub(r"[^\0-\uffff]", "00", value)[:128].removeprefix("#"))
+    digits += "0" * (-len(digits) % 3 if digits else 3)
+    size = len(digits) // 3
+    parts = [digits[n * size : (n + 1) * size][-8:] for n in range(3)]
+    while len(parts[0]) > 2 and all(part[0] == "0" for part in parts):
+        parts = [part[1:] for part in parts]
+    red, green, blue = (int(part[:2], 16) for part in parts)
+    return red, green, blue
 
 
 def _mixed(top: Color, bottom: Color, alpha: float) -> Color:
@@ -1187,6 +1199,9 @@ def _css_hides(rules: list[_Rule]) -> str | None:
     words = defaultdict[str, set[str]](set)
     for rule in rules:
         words[rule.name] |= set(rule.text.split())
+    for name in ("display", "visibility", "text-indent", "clip", "clip-path"):
+        if any("var(" in word for word in words[name]):
+            return "a style that could not be checked"
     if "none" in words["display"]:
         return "display:none"
     if {"hidden", "collapse"} & words["visibility"]:
@@ -1241,6 +1256,9 @@ def _css_size(rule: _Rule, parent: float | None, now: float | None) -> float | N
         token = rule.tokens[0]
         if token.type == "percentage":
             return None if parent is None else parent * token.value / 100
+        if rule.text in ("smaller", "larger"):
+            step = _SMALLER if rule.text == "smaller" else 1 / _SMALLER
+            return None if parent is None else parent * step
         if token.type == "ident":
             return {**_FONT_SIZES, "initial": 12.0}.get(rule.text, now)
         if token.type == "number" and now is not None:  # old pages: pixels, or no effect at all
@@ -1286,6 +1304,8 @@ def _html_look(element: Any, look: _Look) -> _Look:
             behind |= {None}
     if written := {"font": element.get("color"), "body": element.get("text")}.get(element.tag):
         color = _old_color(written)
+    if element.tag in ("small", "sub", "sup") and size is not None:
+        size *= _SMALLER
     fade = 1.0
     for rule in rules:
         if rule.name == "color":
