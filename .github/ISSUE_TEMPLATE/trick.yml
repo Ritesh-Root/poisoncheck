@@ -1,0 +1,25 @@
+name: A trick that gets past the check
+description: Hidden text that PoisonCheck does not find
+labels: [missed]
+body:
+  - type: input
+    id: file
+    attributes:
+      label: File type
+      placeholder: PDF, Word, email
+    validations:
+      required: true
+  - type: textarea
+    id: how
+    attributes:
+      label: How is the text hidden?
+      description: Attach the smallest file that shows it. Use invented text, never a real document.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: What did `poisoncheck scan` print?
+      render: text
+    validations:
+      required: true

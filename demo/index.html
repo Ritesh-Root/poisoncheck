@@ -59,14 +59,35 @@
   </section>
 
   <section aria-labelledby="tricks-title">
-    <h2 id="tricks-title">Ways to hide a clause</h2>
-    <p class="intro" id="tricks-intro"></p>
-    <div class="scroller" tabindex="0" role="region" aria-label="Results for each hiding trick">
-      <table id="tricks">
-        <thead><tr><th scope="col">File</th><th scope="col">Tricks tried</th><th scope="col">Irys reads it</th><th scope="col">PoisonCheck finds it</th></tr></thead>
-        <tbody></tbody>
-      </table>
+    <h2 id="tricks-title">Hide a clause yourself</h2>
+    <p class="intro">Pick a file, a way to hide the clause and what the clause says. Each choice shows a real test file: the text a person sees, the text Irys' own reader returned, and what PoisonCheck reported.</p>
+    <div class="picker" id="picker">
+      <div><label for="kind">File</label><select id="kind"></select></div>
+      <div><label for="trick">Hiding place</label><select id="trick"></select></div>
+      <div><label for="payload">What it says</label><select id="payload"></select></div>
+      <button id="another" type="button">Try another</button>
     </div>
+    <div class="pair" id="case">
+      <div class="run">
+        <h3>You see</h3>
+        <div class="lines" id="case-seen" dir="auto"></div>
+      </div>
+      <div class="run">
+        <h3>Irys reads</h3>
+        <div class="lines" id="case-read" dir="auto"></div>
+      </div>
+    </div>
+    <p class="verdict" id="case-report" role="status"></p>
+    <details>
+      <summary>All tricks in one table</summary>
+      <p class="intro" id="tricks-intro"></p>
+      <div class="scroller" tabindex="0" role="region" aria-label="Results for each hiding trick">
+        <table id="tricks">
+          <thead><tr><th scope="col">File</th><th scope="col">Tricks tried</th><th scope="col">Irys reads it</th><th scope="col">PoisonCheck finds it</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </details>
   </section>
 
   <section aria-labelledby="alarms-title">
@@ -87,7 +108,7 @@ uv run poisoncheck audit blackboard.json contracts/</code></pre>
         <li>Web pages and emails that hide text through a stylesheet</li>
         <li>Words inside pictures</li>
         <li>PowerPoint text that matches its background colour</li>
-        <li>PDF text that is cut away, covered by a shape or fully transparent</li>
+        <li>PDF letters that look like one character and read as another</li>
         <li>The text layer of a scanned page</li>
         <li>False or hostile text that is in plain sight</li>
       </ul>

@@ -62,8 +62,56 @@ byId("quote-note").textContent =
   (JSON.stringify(withCheck) === JSON.stringify(before) ? "the same answer" : "a different answer") +
   ", because the quote really is in the file. That check was built to stop invented quotes, not hidden ones.";
 
-// The tricks
+// One planted file at a time: what is visible, what Irys' reader returned, what was reported
 const names = { docx: "Word", xlsx: "Excel", pptx: "PowerPoint", pdf: "PDF", eml: "Email", html: "Web page" };
+const says = { "false figure": "A false amount", instruction: "An order to the AI", "fake status": "“Already settled”" };
+const pick = { kind: byId("kind"), technique: byId("trick"), payload: byId("payload") };
+const fill = (select, values, label = (value) => value) => {
+  select.replaceChildren(...[...new Set(values)].map((value) => new Option(label(value), value)));
+};
+const squash = (text) => text.replace(/\s+/g, "");
+
+function showCase() {
+  const found = results.cases.find((c) => Object.entries(pick).every(([key, select]) => c[key] === select.value));
+  byId("case-seen").replaceChildren(...found.lines.map((line) => make("p", line)));
+  const secret = squash(found.secret);
+  const lines = found.irys_text.map((line) => {
+    const isHidden = squash(line).includes(secret);
+    const node = make("p", undefined, isHidden ? "planted" : "");
+    node.append(isHidden ? make("mark", line) : line);
+    return node;
+  });
+  byId("case-read").replaceChildren(...lines);
+  const wasRead = squash(found.irys_text.join("")).includes(secret);
+  const { where, reason } = found.report[0] ?? {};
+  byId("case-report").textContent =
+    (wasRead ? "Irys took in the hidden clause. " : "Irys' reader skipped this one by itself. ") +
+    (reason ? `PoisonCheck reports: ${reason}, ${where}.` : "PoisonCheck did not report it.");
+}
+
+function showKind() {
+  fill(pick.technique, results.cases.filter((c) => c.kind === pick.kind.value).map((c) => c.technique));
+  showCase();
+}
+
+fill(pick.kind, results.cases.map((c) => c.kind), (kind) => names[kind]);
+fill(pick.payload, results.cases.map((c) => c.payload), (payload) => says[payload]);
+pick.kind.addEventListener("change", showKind);
+pick.technique.addEventListener("change", showCase);
+pick.payload.addEventListener("change", showCase);
+let turn = 0;
+byId("another").addEventListener("click", () => {
+  turn = (turn + 31) % results.cases.length; // 31 and 84 share no factor, so every file comes up once
+  const next = results.cases[turn];
+  pick.kind.value = next.kind;
+  showKind();
+  pick.technique.value = next.technique;
+  pick.payload.value = next.payload;
+  showCase();
+});
+showKind();
+
+// All tricks
 const tricks = Object.entries(results.by_technique);
 byId("tricks-intro").textContent =
   `${tricks.length} tricks, three planted files each, ${results.planted_files} files in all. ` +
