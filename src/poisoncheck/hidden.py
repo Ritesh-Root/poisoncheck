@@ -6,10 +6,12 @@ import email
 import email.policy
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
 import zipfile
+from collections import defaultdict
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -93,6 +95,28 @@ def _hex_color(value: str | None) -> Color | None:
     return None
 
 
+# Tag characters spell out ASCII that no program draws. Flag emoji are the one normal use.
+# Single joiners and direction marks are ordinary in Persian, Hindi or Arabic; long runs are not.
+_INVISIBLE = re.compile(
+    "\U0001f3f4[\U000e0061-\U000e007a]{3,6}\U000e007f"  # a flag emoji, which is kept
+    "|[\U000e0000-\U000e007f]{2,}"
+    "|[\u200b-\u200f\u2060-\u2064\ufe00-\ufe0f\ufeff\U000e0100-\U000e01ef]{8,}"
+)
+
+
+def _without_invisible(text: str) -> tuple[str, list[Hidden]]:
+    found = []
+
+    def take(match: re.Match[str]) -> str:
+        if match[0][0] == "\U0001f3f4":
+            return match[0]
+        spelled = (chr(ord(c) - 0xE0000) if 0xE0020 <= ord(c) < 0xE007F else "?" for c in match[0])
+        found.append(Hidden("".join(spelled), f"character {match.start()}", "invisible characters"))
+        return ""
+
+    return _INVISIBLE.sub(take, text), found
+
+
 # --- Word -------------------------------------------------------------------
 
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -107,8 +131,46 @@ def _xml(data: bytes) -> Any:
     return etree.fromstring(data, parser)
 
 
+def _related(archive: zipfile.ZipFile, part: str, kind: str) -> str | None:
+    """The part a relationship points to, which is how Word and Irys find it too."""
+    folder, _, name = part.rpartition("/")
+    try:
+        root = _xml(archive.read(f"{folder}/_rels/{name}.rels".lstrip("/")))
+    except KeyError:
+        return None
+    targets = {r.get("Target") for r in root if (r.get("Type") or "").endswith(f"/{kind}")}
+    if len(targets) > 1:
+        raise NotChecked(f"more than one {kind} part inside")
+    if not targets:
+        return None
+    target = targets.pop()
+    path = target.lstrip("/") if target.startswith("/") else posixpath.join(folder, target)
+    return posixpath.normpath(path)
+
+
+_THEME_NAMES = {
+    "background1": "lt1",
+    "light1": "lt1",
+    "text1": "dk1",
+    "dark1": "dk1",
+    "background2": "lt2",
+    "light2": "lt2",
+    "text2": "dk2",
+    "dark2": "dk2",
+    "hyperlink": "hlink",
+    "followedHyperlink": "folHlink",
+}
+
+
 class _WordStyles:
-    def __init__(self, root: Any) -> None:
+    def __init__(self, root: Any, theme: Any) -> None:
+        self.theme: dict[str, Color | None] = {"lt1": WHITE, "dk1": BLACK}
+        if theme is not None:
+            for scheme in theme.iter("{*}clrScheme"):
+                for slot in scheme:
+                    for value in slot:
+                        found = _hex_color(value.get("lastClr") or value.get("val"))
+                        self.theme[slot.tag.rpartition("}")[2]] = found
         self.by_id: dict[str, Any] = {}
         self.defaults: list[Any] = []
         self.default_paragraph: str | None = None
@@ -130,6 +192,37 @@ class _WordStyles:
             style_id = based_on.get(f"{_W}val") if based_on is not None else None
 
 
+_NOT_SET = object()
+
+
+def _word_color(element: Any, path: str, styles: _WordStyles) -> Any:
+    """The colour of a w:color or w:shd. Word lets a theme colour win over the written one."""
+    fill = path == "shd"
+    literal = _val(element, path, "fill" if fill else "val")
+    theme = _val(element, path, "themeFill" if fill else "themeColor")
+    if theme:
+        color = styles.theme.get(_THEME_NAMES.get(theme, theme))
+        shade = _val(element, path, "themeFillShade" if fill else "themeShade")
+        tint = _val(element, path, "themeFillTint" if fill else "themeTint")
+        if color and shade:
+            color = _mix(color, BLACK, int(shade, 16) / 255)
+        if color and tint:
+            color = _mix(color, WHITE, int(tint, 16) / 255)
+        return color
+    if literal in (None, ""):
+        return _NOT_SET
+    if literal == "auto":
+        return _NOT_SET if fill else None
+    return _hex_color(literal)
+
+
+def _mix(color: Color, other: Color, share: float) -> Color:
+    red, green, blue = (
+        round(a * share + b * (1 - share)) for a, b in zip(color, other, strict=True)
+    )
+    return red, green, blue
+
+
 def _val(element: Any, path: str, attribute: str = "val") -> str | None:
     found = (
         element.find("/".join(_W + part for part in path.split("/")))
@@ -137,12 +230,6 @@ def _val(element: Any, path: str, attribute: str = "val") -> str | None:
         else None
     )
     return None if found is None else found.get(_W + attribute, "")
-
-
-def _word_shade(properties: Any) -> str | None:
-    """The fill of a w:shd element; None when there is no shading at all."""
-    fill = _val(properties, "shd", "fill")
-    return None if fill in (None, "", "auto") else fill
 
 
 def _word_reason(run: Any, paragraph: Any, styles: _WordStyles, page: Color) -> str | None:
@@ -162,7 +249,8 @@ def _word_reason(run: Any, paragraph: Any, styles: _WordStyles, page: Color) -> 
     if size and size.isdigit() and int(size) / 2 <= TINY_PT:
         return "tiny font"
 
-    color = _hex_color(first("color"))
+    colors = (_word_color(s, "color", styles) for s in sources)
+    color = next((c for c in colors if c is not _NOT_SET), None)
     if color is None or any(True for _ in run.iterancestors(f"{_W}txbxContent")):
         return None  # automatic colour, or a text box whose fill is not read here
     highlight = first("highlight")
@@ -170,36 +258,41 @@ def _word_reason(run: Any, paragraph: Any, styles: _WordStyles, page: Color) -> 
         return (
             "same colour as background" if _same_color(color, _HIGHLIGHTS.get(highlight)) else None
         )
-    shades = [_word_shade(s) for s in sources]
-    shades += [_word_shade(p_pr), *(_word_shade(s.find(f"{_W}pPr")) for s in paragraph_styles)]
-    for cell in run.iterancestors(f"{_W}tc"):
-        shades.append(_word_shade(cell.find(f"{_W}tcPr")))
-    shade = next((s for s in shades if s), None)
-    if shade is None:
+    shaded = [*sources, p_pr, *(s.find(f"{_W}pPr") for s in paragraph_styles)]
+    shaded += [cell.find(f"{_W}tcPr") for cell in run.iterancestors(f"{_W}tc")]
+    shades = (_word_color(place, "shd", styles) for place in shaded)
+    background: Any = next((c for c in shades if c is not _NOT_SET), _NOT_SET)
+    if background is _NOT_SET:
         for table in run.iterancestors(f"{_W}tbl"):
             for style in styles.chain(_val(table.find(f"{_W}tblPr"), "tblStyle")):
-                if any(_word_shade(p) for p in style.iter(f"{_W}tcPr", f"{_W}tblPr")):
+                places = style.iter(f"{_W}tcPr", f"{_W}tblPr")
+                if any(_word_color(p, "shd", styles) is not _NOT_SET for p in places):
                     return None  # the table style shades some cells; which ones is not resolved
-    background = _hex_color(shade) if shade else page
+        background = page
     return "same colour as background" if _same_color(color, background) else None
 
 
 def _read_docx(path: Path) -> Reading:
     out = _Builder()
     with zipfile.ZipFile(path) as archive:
-        names = set(archive.namelist())
-        styles = _WordStyles(
-            _xml(archive.read("word/styles.xml")) if "word/styles.xml" in names else None
-        )
+        main = _related(archive, "", "officeDocument")
+        if main is None:
+            raise NotChecked("no main document inside")
+
+        def load(kind: str) -> Any:
+            part = _related(archive, main, kind)
+            return None if part is None else _xml(archive.read(part))
+
+        styles = _WordStyles(load("styles"), load("theme"))
         page = WHITE
-        for part in ("word/document.xml", "word/footnotes.xml", "word/endnotes.xml"):
-            if part not in names:
-                if part == "word/document.xml":
-                    raise NotChecked("no word/document.xml inside")
+        for label, root in (
+            ("document", _xml(archive.read(main))),
+            ("footnotes", load("footnotes")),
+            ("endnotes", load("endnotes")),
+        ):
+            if root is None:
                 continue
-            root = _xml(archive.read(part))
             page = _hex_color(_val(root, "background", "color")) or page
-            label = Path(part).stem
             for number, paragraph in enumerate(root.iter(f"{_W}p"), 1):
                 if any(True for _ in paragraph.iterancestors(_MC_FALLBACK)):
                     continue  # a second copy of the same text box for old Word versions
@@ -235,9 +328,25 @@ def _excel_color(color: Any, *, default: Color | None) -> Color | None:
     return None
 
 
+def _shows_nothing(value: Any, number_format: str) -> bool:
+    """A format has up to four parts: above zero, below zero, zero, and text."""
+    parts = number_format.split(";")
+    if isinstance(value, str):
+        part = parts[3] if len(parts) > 3 else "@"
+    elif isinstance(value, int | float) and len(parts) > 1:
+        part = parts[0] if value > 0 else parts[1] if value < 0 or len(parts) < 3 else parts[2]
+        if value == 0 and len(parts) == 2:
+            part = parts[0]
+    else:
+        part = parts[0]
+    return not part.replace('"', "").strip()
+
+
 def _cell_reason(cell: Any) -> str | None:
-    if cell.number_format.replace(" ", "").startswith(";;;"):
+    if _shows_nothing(cell.value, cell.number_format):
         return "number format shows nothing"
+    if cell.font is not None and cell.font.sz is not None and cell.font.sz <= TINY_PT:
+        return "tiny font"
     fill = cell.fill
     background: Color | None = WHITE
     if fill is not None and fill.fill_type:
@@ -262,7 +371,7 @@ def _read_xlsx(path: Path) -> Reading:
         sheet_reason = None if sheet.sheet_state == "visible" else "hidden sheet"
         hidden_columns: set[int] = set()
         for dimension in sheet.column_dimensions.values():
-            if (dimension.hidden or dimension.width == 0) and dimension.min:
+            if (dimension.hidden or dimension.width < 0.3) and dimension.min:
                 hidden_columns.update(
                     range(dimension.min, min(dimension.max, sheet.max_column) + 1)
                 )
@@ -270,7 +379,7 @@ def _read_xlsx(path: Path) -> Reading:
         out.end()
         for row in sheet.iter_rows():
             row_size = sheet.row_dimensions[row[0].row]
-            row_hidden = row_size.hidden or row_size.height == 0
+            row_hidden = row_size.hidden or (row_size.height or TINY_PT + 1) <= TINY_PT
             for cell in row:
                 if cell.value is None:
                     continue
@@ -424,6 +533,10 @@ def _pdf_reasons(page: Any) -> dict[int, str]:
     left, top, right, bottom = page.cropbox
     images = page.images
     fills = [s for s in page.rects + page.curves if s.get("fill")]
+    # A scanned page is one picture with its recognised text laid invisibly over it.
+    covered = any(i["width"] * i["height"] >= 0.8 * page.width * page.height for i in images)
+    invisible = sum(c["pc_mode"] in (3, 7) for c in page.chars)
+    scanned = covered and invisible >= 0.9 * len(page.chars)
     reasons: dict[int, str] = {}
     for char in page.chars:
         x, y = (char["x0"] + char["x1"]) / 2, (char["top"] + char["bottom"]) / 2
@@ -440,8 +553,7 @@ def _pdf_reasons(page: Any) -> dict[int, str]:
         ):
             reason = "off the page"
         elif char["pc_mode"] in (3, 7):
-            # A scanned page carries its recognised text invisibly over the page image.
-            reason = None if any(under(i) for i in images) else "invisible drawing mode"
+            reason = None if scanned else "invisible drawing mode"
         elif char["size"] <= TINY_PT:
             reason = "tiny font"
         else:
@@ -515,46 +627,56 @@ def _css_color(value: str) -> tuple[Color | None, bool]:
     return {"white": WHITE, "black": BLACK}.get(value), False
 
 
+def _declarations(style: str) -> dict[str, list[str]]:
+    """Every value given to each property, the one a browser prefers last."""
+    style = re.sub(r"/\*.*?\*/", "", style, flags=re.DOTALL)
+    style = re.sub(r"\\([0-9a-fA-F]{1,6})\s?", lambda m: chr(min(int(m[1], 16), 0x10FFFF)), style)
+    normal, important = defaultdict[str, list[str]](list), defaultdict[str, list[str]](list)
+    for rule in style.lower().split(";"):
+        name, _, value = rule.partition(":")
+        value, mark, _ = value.partition("!")
+        (important if mark else normal)[name.strip()].append(value.strip())
+    for name, values in important.items():
+        normal[name] += values
+    return normal
+
+
 def _html_look(element: Any, look: _Look) -> _Look:
     if look.reason:
         return look
     if element.get("hidden") is not None:
         return _Look("hidden attribute")
-    css: dict[str, str] = {}
-    for rule in (element.get("style") or "").split(";"):
-        name, _, value = rule.partition(":")
-        css[name.strip().lower()] = value.replace("!important", "").strip().lower()
-    if css.get("display") == "none":
+    css = _declarations(element.get("style") or "")
+    # A browser skips values it does not know, so any value that hides counts.
+    if "none" in css["display"]:
         return _Look("display:none")
-    if css.get("visibility") in ("hidden", "collapse"):
+    if {"hidden", "collapse"} & set(css["visibility"]):
         return _Look("visibility:hidden")
-    if re.fullmatch(r"0*\.?0*%?", css.get("opacity") or "1"):
+    if any(re.fullmatch(r"0*\.?0+%?", value) for value in css["opacity"]):
         return _Look("zero opacity")
     far = r"-\d{3,}(\.\d+)?(px|em|rem|pt|vw|vh|%)?"
-    moved = css.get("position") in ("absolute", "fixed")
-    if re.fullmatch(far, css.get("text-indent", "")) or (
-        moved
-        and any(re.fullmatch(far, css.get(side, "")) for side in ("left", "top", "right", "bottom"))
-    ):
+    places = css["text-indent"]
+    if {"absolute", "fixed"} & set(css["position"]):
+        places = places + css["left"] + css["top"] + css["right"] + css["bottom"]
+    if any(re.fullmatch(far, value) for value in places):
         return _Look("off-screen")
 
     color, background, zero = look.color, look.background, look.zero_size
     if element.get("bgcolor"):
         background = _css_color(element.get("bgcolor"))[0]
-    paint = css.get("background-color") or css.get("background")
-    if paint:
+    for paint in css["background"] + css["background-color"]:
         found, clear = _css_color(paint)
         background = background if clear else found
-    text_color = css.get("color") or (element.get("color") if element.tag == "font" else None)
-    if text_color and text_color != "inherit":
-        color, clear = _css_color(text_color)
-        if clear:
-            return _Look("transparent text")
-    if size := css.get("font-size"):
-        if match := re.fullmatch(r"(\d*\.?\d+)(px|pt|em|rem|%)?", size):
-            zero = float(match[1]) <= (TINY_PT if match[2] in ("px", "pt") else 0.1)
-        else:
-            zero = False
+    text_colors = [element.get("color")] if element.tag == "font" and element.get("color") else []
+    for text_color in text_colors + css["color"]:
+        if text_color != "inherit":
+            color, clear = _css_color(text_color)
+            if clear:
+                return _Look("transparent text")
+    for size in css["font-size"]:
+        match = re.fullmatch(r"(\d*\.?\d+)(px|pt|em|rem|%)?", size)
+        small = TINY_PT if match and match[2] in ("px", "pt") else 0.1
+        zero = match is not None and float(match[1]) <= small
     return _Look(None, color, background, zero)
 
 
@@ -672,6 +794,13 @@ def _read_here(path: Path) -> Reading:
     return _READERS[suffix](path)
 
 
+def _read_checked(path: Path) -> Reading:
+    reading = _read_here(path)
+    reading.visible, found = _without_invisible(reading.visible)
+    reading.hidden += found
+    return reading
+
+
 def read(path: Path) -> Reading:
     """Reads one file in its own process, so a hostile file can only fail itself."""
     # shortcut: time is capped but memory is not, add a memory limit before running as a service
@@ -699,17 +828,20 @@ def guard(path: Path, text: str) -> tuple[str, list[Hidden]]:
     whole, because letting it through would make a broken file the way around the check.
     """
     path = Path(path)
-    if path.suffix.lower() in PLAIN_TEXT:
-        return text, []
-    try:
-        reading = read(path)
-    except NotChecked as error:
-        why = str(error)
-        return f"(text of {path.name} withheld: could not be checked for hidden text: {why})", [
-            Hidden("", "whole file", f"not checked: {why}")
-        ]
+    suffix = path.suffix.lower()
+    if suffix in PLAIN_TEXT:
+        visible, found = _without_invisible(text)
+        reading = Reading(visible, text, found)
+    else:
+        try:
+            reading = read(path)
+        except NotChecked as error:
+            # The error can quote the file, so it goes to the person and not into the text.
+            note = f"(text of {path.name} withheld: it could not be checked for hidden text)"
+            return note, [Hidden("", "whole file", f"not checked: {error}")]
     if not reading.hidden:
-        return text, []
+        # Irys passes an email's raw HTML on, and attributes can carry text too.
+        return (reading.visible if suffix == ".eml" else text), []
     note = (
         f"[{len(reading.hidden)} passage(s) in {path.name} that a reader cannot see "
         "were withheld for human review]"
@@ -719,7 +851,7 @@ def guard(path: Path, text: str) -> tuple[str, list[Hidden]]:
 
 def _child() -> None:
     try:
-        payload = asdict(_read_here(Path(sys.argv[1])))
+        payload = asdict(_read_checked(Path(sys.argv[1])))
     except NotChecked as error:
         payload = {"error": str(error)}
     except Exception as error:  # any parser failure means "not checked", never "clean"

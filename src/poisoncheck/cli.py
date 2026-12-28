@@ -101,11 +101,12 @@ def main(argv: list[str] | None = None) -> int:
         "skipped": skipped,
     }
     if board is not None:
-        fixed, findings, undone = audit(board, readings)
-        output.write_text(json.dumps(fixed, indent=2, ensure_ascii=False), encoding="utf-8")
+        result = audit(board, readings, failed)
+        output.write_text(json.dumps(result.board, indent=2, ensure_ascii=False), encoding="utf-8")
         report |= {
-            "quarantined": [asdict(f) for f in findings],
-            "undone": undone,
+            "quarantined": [asdict(f) for f in result.quarantined],
+            "undone": result.undone,
+            "unmatched": result.unmatched,
             "output": str(output),
         }
     if args.json:
@@ -113,13 +114,20 @@ def main(argv: list[str] | None = None) -> int:
     else:
         _print_documents(readings, failed, skipped)
         if board is not None:
-            print(f"\n{len(findings)} of {len(fixed['entries'])} entries quarantined")
-            for finding in findings:
+            print(
+                f"\n{len(result.quarantined)} of {len(result.board['entries'])} entries quarantined"
+            )
+            for finding in result.quarantined:
                 print(
                     f"  {_safe(finding.entry_id)} ({_safe(finding.document)}): {_safe(finding.why)}"
                 )
-            for line in undone:
+            for line in result.undone:
                 print(f"  {_safe(line)}")
+            if result.unmatched:
+                print(
+                    f"  {len(result.unmatched)} entries cite a file that is not in this folder, "
+                    "so they were not compared with it"
+                )
             print(f"Saved to {output}. The original board was not changed.")
 
     if failed or not readings:

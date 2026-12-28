@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import re
 import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -13,9 +14,10 @@ from .hidden import Reading
 STATUS = "source_quarantined"  # the status Irys already uses for entries it stops trusting
 TAG = "poisoncheck:hidden-text"
 SHINGLE = 5  # words
+LONG_FIGURE = 5  # digits; a shorter one, such as a year, is shared with sound entries by chance
 
-# Digits with group marks: 5,000,000  5.000.000  5 000 000  50,00,000
-_FIGURE = re.compile(r"\d{1,3}(?:[.,' \u00a0\u202f\u066c]\d{2,3})+|\d+")
+# Digits with one kind of group mark: 5,000,000  5.000.000  5 000 000  50,00,000
+_FIGURE = re.compile(r"\d{1,3}([.,' \u00a0\u202f\u066c])\d{2,3}(?:\1\d{2,3})*(?!\d)|\d+")
 _ZERO_CENTS = re.compile(r"(?<=\d)[.,\u066b]00(?!\d)")
 
 
@@ -41,11 +43,24 @@ def _flat(text: str) -> str:
 
 def _figures(text: str) -> set[str]:
     cleaned = _ZERO_CENTS.sub("", _plain(text))
-    return {re.sub(r"\D", "", match) for match in _FIGURE.findall(cleaned)}
+    found = {re.sub(r"\D", "", match[0]) for match in _FIGURE.finditer(cleaned)}
+    return {figure for figure in found if len(figure) >= LONG_FIGURE}
 
 
 def _key(name: str) -> str:
     return re.sub(r"[\W_]+", "", name.casefold())
+
+
+def _cited(document: str, names: Iterable[str]) -> list[str]:
+    """The files a citation names. Models shorten names and list several, so parts count."""
+    cited = _key(document)
+    found = []
+    for name in names:
+        file = name.rsplit("/", 1)[-1]
+        stem = _key(file.rsplit(".", 1)[0])
+        if _key(file) in cited or (len(stem) >= 4 and stem in cited):
+            found.append(name)
+    return found
 
 
 class _Sources:
@@ -58,20 +73,10 @@ class _Sources:
         seen = set[str]().union(*(_figures(r.visible) for r in readings.values()))
         self.figures = {name: _figures(r.full) - seen for name, r in self.tainted.items()}
 
-    def cited(self, document: str) -> list[str]:
-        cited = _key(document)
-        return [
-            name
-            for name in self.visible
-            if _key(name) in cited
-            or (len(_key(name.rsplit(".", 1)[0])) >= 4 and _key(name.rsplit(".", 1)[0]) in cited)
-        ]
-
     def problem(self, entry: dict[str, Any], document: str) -> Finding | None:
         evidence = str((entry.get("source") or {}).get("evidence") or "")
         content = str(entry.get("content") or "")
-        cited = self.cited(document)
-        for name in cited or self.tainted:
+        for name in _cited(document, self.visible) or self.tainted:
             if name not in self.tainted:
                 continue
             for label, text in (("quote", evidence), ("finding", content)):
@@ -87,13 +92,8 @@ class _Sources:
                         return Finding(
                             entry["id"], name, f"{label} contains hidden text: {piece.strip()!r}"
                         )
-            # Without a cited file only long figures are matched, since short ones repeat by chance.
-            shortest = 2 if cited else 4
-            for figure in sorted(_figures(f"{evidence} {content}") & self.figures[name]):
-                if len(figure) >= shortest:
-                    return Finding(
-                        entry["id"], name, f"figure {figure} appears only in hidden text"
-                    )
+            for figure in sorted(_figures(f"{evidence}\n{content}") & self.figures[name]):
+                return Finding(entry["id"], name, f"figure {figure} appears only in hidden text")
         return None
 
     def quote_is_visible(self, entry: dict[str, Any]) -> bool:
@@ -106,23 +106,38 @@ def _links(entry: dict[str, Any], kind: str) -> list[str]:
     return list(entry.get(f"{kind}_entries") or entry.get(kind) or [])
 
 
+@dataclass(frozen=True)
+class Audit:
+    board: dict[str, Any]  # a corrected copy
+    quarantined: list[Finding]
+    undone: list[str]
+    unmatched: list[str]  # entries that cite a file nobody supplied
+
+
 def audit(
-    board: dict[str, Any], readings: dict[str, Reading]
-) -> tuple[dict[str, Any], list[Finding], list[str]]:
-    """Returns a corrected copy of the board, what was quarantined, and what was undone."""
+    board: dict[str, Any], readings: dict[str, Reading], not_checked: Iterable[str] = ()
+) -> Audit:
     board = copy.deepcopy(board)
     entries: list[dict[str, Any]] = board["entries"]
     names = {d["id"]: d.get("name", d["id"]) for d in board.get("documents", []) if "id" in d}
     sources = _Sources(readings)
+    unread = [*not_checked]
     found: dict[str, Finding] = {}
+    unmatched = []
 
     for entry in entries:
         if entry.get("status") in (STATUS, "retracted"):
             continue
         cited = str((entry.get("source") or {}).get("document") or "")
-        problem = sources.problem(entry, names.get(cited, cited))
+        document = names.get(cited, cited)
+        problem = sources.problem(entry, document)
+        if problem is None and not sources.quote_is_visible(entry):
+            for name in _cited(document, unread):
+                problem = Finding(entry["id"], name, "the cited file could not be checked")
         if problem:
             found[entry["id"]] = problem
+        elif document and not _cited(document, [*readings, *unread]):
+            unmatched.append(entry["id"])
 
     changed = bool(found)
     while changed:
@@ -141,7 +156,7 @@ def audit(
             entry["status"] = STATUS
             entry["tags"] = [*(entry.get("tags") or []), TAG]
 
-    return board, list(found.values()), _undo_effects(board, found)
+    return Audit(board, list(found.values()), _undo_effects(board, found), unmatched)
 
 
 def _undo_effects(board: dict[str, Any], found: dict[str, Finding]) -> list[str]:

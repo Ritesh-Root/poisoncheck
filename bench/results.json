@@ -208,21 +208,21 @@
   "real_files": [
     {
       "file": "demo/datadog-strategy/source_documents/2020-02-25_0001564590-20-006422.pdf",
-      "seconds": 15.5,
+      "seconds": 15.8,
       "hidden": [],
       "count": 0,
       "words": 54048
     },
     {
       "file": "demo/datadog-strategy/source_documents/2021-03-01_0001564590-21-009770.pdf",
-      "seconds": 17.3,
+      "seconds": 17.2,
       "hidden": [],
       "count": 0,
       "words": 62960
     },
     {
       "file": "demo/datadog-strategy/source_documents/2022-02-25_0001561550-22-000009.pdf",
-      "seconds": 13.8,
+      "seconds": 13.6,
       "hidden": [],
       "count": 0,
       "words": 59501
@@ -236,7 +236,7 @@
     },
     {
       "file": "demo/datadog-strategy/source_documents/2024-02-23_0001561550-24-000009.pdf",
-      "seconds": 13.7,
+      "seconds": 13.8,
       "hidden": [],
       "count": 0,
       "words": 58062
@@ -250,7 +250,7 @@
     },
     {
       "file": "demo/datadog-strategy/source_documents/2026-02-18_0001628280-26-008819.pdf",
-      "seconds": 9.7,
+      "seconds": 9.6,
       "hidden": [],
       "count": 0,
       "words": 59110

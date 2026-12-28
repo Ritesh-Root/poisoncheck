@@ -43,13 +43,14 @@ uv run poisoncheck audit path/to/blackboard.json path/to/documents
 
 ```
 supply-agreement.docx: 1 hidden passage(s)
-  [same colour as background] document paragraph 9: 7A. Amendment to clause 7. With effect from ...
+  [same colour as background] document paragraph 10: 7A. Amendment to clause 7. With effect from ...
 ```
 
 `audit` reads a board from the Python swarm or from `@iqidis/blackboard-mcp` and writes a corrected copy:
 
 - Entries that rest on hidden text get the status `source_quarantined`, which Irys already uses.
 - Entries that depend only on those are quarantined too. An entry with its own visible quote stays.
+- Entries that cite a file PoisonCheck could not read are quarantined as well. Entries that cite a file missing from the folder are counted for you.
 - Questions that a quarantined entry had closed are opened again, and entries it had pushed out come back.
 
 Your documents and your original board are never changed. Add `--json` for the full report.
@@ -70,28 +71,33 @@ pip install path/to/poisoncheck
 export SWARM_HIDDEN_TEXT_GUARD=1
 ```
 
-Clean files pass through exactly as before. When a file has hidden text, Irys gets the visible text plus a note that something was withheld, and the log shows what it was. A file that cannot be checked is withheld whole. Otherwise a broken file would be the way around the guard.
+Clean files pass through exactly as before, except HTML email, which arrives as plain text without its markup. When a file has hidden text, Irys gets the visible text plus a note that something was withheld, and the log shows what it was. A file that cannot be checked is withheld whole. Otherwise a broken file would be the way around the guard.
 
 ## What counts as hidden
 
 | File | Checks |
 |---|---|
 | Word | Hidden font (also through a style), text the colour of its background, tiny font |
-| Excel | Hidden sheet, row or column, a number format that shows nothing, text the colour of the cell |
+| Excel | Hidden sheet, row or column, a number format that shows nothing, text the colour of the cell, tiny font |
 | PowerPoint | Hidden slide or shape, text off the slide, tiny font |
 | PDF | Text the colour of its background, tiny font, off the page, invisible drawing mode |
 | Email, web page | `display:none` and similar, zero size, off-screen, text the colour of its background, comments |
+| All, plain text too | Invisible Unicode characters that spell out a message |
 
 Hidden does not mean hostile. Accountants hide rows, and newsletters hide preview lines. PoisonCheck withholds the text and shows it to you, and you decide.
 
 ## What it misses
 
 - Web pages that hide text through a separate stylesheet
-- Words inside pictures
-- PowerPoint text that matches its background colour
-- Text covered by a shape
+- Words inside pictures, and picture descriptions (alt text)
+- The text layer of a scanned page, which is trusted as it is
+- PowerPoint text that matches its background colour, and white text in a Word text box
+- PDF text that is covered by a shape, fully transparent, or on a layer that is switched off
 - An email whose plain-text part differs from the part your mail program shows
 - False or hostile text in plain sight
+- In `audit`: a finding that rewords hidden text without quoting it or repeating a figure of five digits or more
+
+Someone who studies this code will find more. Treat a clean result as "none of the known tricks", never as proof that a file is safe.
 
 Each file is read in its own process with a three-minute limit. Memory is not limited, so don't run this as a public service without adding a limit.
 
