@@ -1059,8 +1059,19 @@ def test_page_that_the_parser_gives_up_on_is_not_clean(noise: str, tmp_path: Pat
         read(page)
     assert SECRET not in guard(page, page.read_text())[0]
     assert strip_html(page.read_text())[0] == ""
+
+
+def test_page_is_read_to_its_end(tmp_path: Path) -> None:
+    page = tmp_path / "page.html"
     page.write_text(f'<p>{VISIBLE}</p>\0<p style="display:none">{SECRET}</p>')
     assert SECRET in " ".join(h.text for h in read(page).hidden)
+    page.write_text(f'<p>{VISIBLE}</p><p title="{SECRET}')  # never closed, so the parser drops it
+    with pytest.raises(NotChecked):
+        read(page)
+    for unclosed in ("<script>", "<textarea>", "<b>"):
+        page.write_text(f"<p>{VISIBLE}</p>{unclosed}more")
+        reading = read(page)
+        assert not reading.hidden and "<!--" not in reading.full
 
 
 def test_comments_around_the_page_are_hidden(tmp_path: Path) -> None:

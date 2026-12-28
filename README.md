@@ -118,7 +118,7 @@ Clean files pass through exactly as before, except web pages and HTML email, whi
 | Excel | Hidden sheet, row or column, a value under a merged cell, a number format that hides the value or draws a different one, a conditional format that can hide it, text the colour of the cell, tiny font |
 | PowerPoint | Hidden slide or shape, text off the slide, tiny font |
 | PDF | Each page is drawn with and without its text. Letters that make no difference to the picture are hidden, whether they are covered, cut away, switched off or the colour of the page. Also tiny font, and one drawn letter that reads as a sentence |
-| Email, web page | `display:none` and similar, zero size, clipped, off-screen, faint or see-through text, text the colour of its background, comments. A page nested too deeply to read in full counts as not checked |
+| Email, web page | `display:none` and similar, zero size, clipped, off-screen, faint or see-through text, text the colour of its background, comments. A page that cannot be read to its end counts as not checked |
 | All, plain text too | Invisible Unicode characters that spell out a message |
 
 Almost the same colour counts too, such as pale grey on white. When a colour or size cannot be worked out, PoisonCheck says so and withholds the text, because whoever hides text can choose a value this code does not know.

@@ -11,6 +11,7 @@ import operator
 import os
 import posixpath
 import re
+import secrets
 import subprocess
 import sys
 import zipfile
@@ -1402,10 +1403,19 @@ def _html(markup: str, where: str, *, blank: bool = False) -> tuple[Any, Reading
 
     if not markup.strip():
         return None, Reading()
+    # Some versions of the parser stop at a zero byte or a limit without a word. The mark at the
+    # end shows whether everything was read; it is random so that a page cannot carry it.
+    end = secrets.token_hex(16)
+    markup = f"{markup.replace(chr(0), chr(0xFFFD))}<!--{end}-->"
     # Parsed from bytes because lxml refuses text that carries its own encoding declaration.
     parser = lxml.html.HTMLParser(encoding="utf-8", huge_tree=False, no_network=True)
     tree = lxml.html.document_fromstring(markup.encode("utf-8", "replace"), parser=parser)
-    if any(entry.level_name == "FATAL" for entry in parser.error_log):
+    parts = [*reversed([*tree.itersiblings(preceding=True)]), tree, *tree.itersiblings()]
+    marked = [e for part in parts for e in part.iter() if end in f"{e.text}{e.tail}"]
+    for element in marked:
+        element.text = re.sub(f"(<!--)?{end}(-->)?", "", element.text or "")
+        element.tail = re.sub(f"(<!--)?{end}(-->)?", "", element.tail or "")
+    if not marked or any(entry.level_name == "FATAL" for entry in parser.error_log):
         raise NotChecked("the page is nested too deeply or broken, so part of it was not read")
     out = _Builder()
 
@@ -1445,7 +1455,7 @@ def _html(markup: str, where: str, *, blank: bool = False) -> tuple[Any, Reading
         elif element.tag in ("td", "th"):
             out.end("\t")
 
-    for part in [*reversed([*tree.itersiblings(preceding=True)]), tree, *tree.itersiblings()]:
+    for part in parts:
         walk(part, _Look())
     return tree, out.done()
 
